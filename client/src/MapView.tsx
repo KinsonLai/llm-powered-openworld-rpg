@@ -10,9 +10,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Coins, Hammer, Leaf, Minus, Plus, Search, Sprout, Store, Swords, User } from "lucide-react";
 import {
   CHUNK, INTERIOR_H, INTERIOR_W, L0_CAP, POIS, adjacentWalkable,
-  buildingLabelAt, chunkAt, findPath, hash2, interiorTileAt, nearestPoi,
+  buildingLabelAt, buildingRefAt, chunkAt, findPath, hash2, interiorTileAt, nearestPoi,
   tileAt, type Tile,
 } from "../../server/src/world2d";
+import spritesheetUrl from "./assets/spritesheet.png";
 import type { GameState, PartId } from "./controls";
 
 type MapNpc = GameState["map"]["npcs"][number];
@@ -32,21 +33,129 @@ const PAL = {
   gold: "#c9a45c", seal: "#b23a2e", herb: "#57c785",
 };
 
+// ── Gemini sprite sheet（code 切分，座標見 assets/spritesheet.json）──
+// 768×512、6 列 × 4 行、cell 128、22 sprites；名稱順序同 names.json 一致。
+// 載入失敗/未載入完一律 fallback 程序繪製，遊戲照行。
+const SPRITE_NAMES = [
+  "player_front", "player_back", "player_left", "player_right",
+  "envoy", "elder", "shopkeeper", "catgirl",
+  "grass", "stone_path", "wood_floor", "roof_tiles",
+  "pine", "bamboo", "rock", "water",
+  "inn", "sect_hall", "medicine_shop", "cottage", "market_stall", "stone_lantern",
+] as const;
+type SpriteName = (typeof SPRITE_NAMES)[number];
+const SPRITE_CELL = 128, SPRITE_COLS = 6;
+const spriteIndex = new Map<string, number>(SPRITE_NAMES.map((n, i) => [n, i]));
+const sheetImg = new Image();
+let sheetReady = false;
+let sheetGen = 0; // 載入完成 +1，bake/tile cache key 跟住失效重烘焙
+sheetImg.onload = () => { sheetReady = true; sheetGen += 1; tileSpriteCache.clear(); };
+sheetImg.onerror = () => { sheetReady = false; };
+sheetImg.src = spritesheetUrl;
+
+// 以底部中心為錨點畫 sprite（人物腳底/建築門口/樹根都係呢個錨點）
+function drawSprite(
+  g: CanvasRenderingContext2D, name: SpriteName,
+  cx: number, bottomY: number, w: number, h: number, flip = false,
+): boolean {
+  if (!sheetReady) return false;
+  const idx = spriteIndex.get(name);
+  if (idx === undefined) return false;
+  const sx = (idx % SPRITE_COLS) * SPRITE_CELL;
+  const sy = Math.floor(idx / SPRITE_COLS) * SPRITE_CELL;
+  if (flip) {
+    g.save();
+    g.translate(cx, 0); g.scale(-1, 1);
+    g.drawImage(sheetImg, sx, sy, SPRITE_CELL, SPRITE_CELL, -w / 2, bottomY - h, w, h);
+    g.restore();
+  } else {
+    g.drawImage(sheetImg, sx, sy, SPRITE_CELL, SPRITE_CELL, cx - w / 2, bottomY - h, w, h);
+  }
+  return true;
+}
+// 全格貼圖（地磚）：填滿指定矩形。inset 裁走 cell 邊緣（石路邊帶綠苔框，
+// 直接拼會出綠色格線）；flip 按格翻轉打散棋盤重複感。
+function drawSpriteFill(
+  g: CanvasRenderingContext2D, name: SpriteName,
+  x: number, y: number, w: number, h: number, flipSeed = 0,
+): boolean {
+  if (!sheetReady) return false;
+  const idx = spriteIndex.get(name);
+  if (idx === undefined) return false;
+  // 草格邊緣暗角最重，裁深啲先唔出棋盤格
+  const inset = name === "grass" ? 26 : name === "water" ? 16 : 11;
+  const sx = (idx % SPRITE_COLS) * SPRITE_CELL + inset;
+  const sy = Math.floor(idx / SPRITE_COLS) * SPRITE_CELL + inset;
+  const sw = SPRITE_CELL - inset * 2;
+  const flipH = (flipSeed & 1) === 1, flipV = (flipSeed & 2) === 2;
+  if (!flipH && !flipV) {
+    g.drawImage(sheetImg, sx, sy, sw, sw, x, y, w, h);
+  } else {
+    g.save();
+    g.translate(x + w / 2, y + h / 2);
+    g.scale(flipH ? -1 : 1, flipV ? -1 : 1);
+    g.drawImage(sheetImg, sx, sy, sw, sw, -w / 2, -h / 2, w, h);
+    g.restore();
+  }
+  return true;
+}
+// 建築標籤 → sprite（按類型揀，唔識嘅用民居/客棧兜底）
+function buildingSprite(label: string): SpriteName {
+  if (/客棧|酒樓|茶館|茶棚|膳堂/.test(label)) return "inn";
+  if (/講堂|藏書|藏經|山門|執事|弟子|劍坪|測靈|大宅|廟|祠|族學|演武|關牆|軍營|烽火/.test(label)) return "sect_hall";
+  if (/藥|丹|靈草|雜貨|鐵匠|糧|法器|功法|攤|舖|鋪|行/.test(label)) return "medicine_shop";
+  return "cottage";
+}
+// NPC 身份 → sprite（陸青崖 envoy、長老 elder、蘇三娘 shopkeeper、揚海 catgirl）
+function npcSprite(name: string, role: string, companion: boolean): SpriteName {
+  if (name === "揚海") return "catgirl";
+  if (name === "陸青崖") return "envoy";
+  if (name === "蘇三娘" || /商|攤|老闆|掌櫃|客棧|店/.test(role)) return "shopkeeper";
+  if (/長老|院主|村長|伯|宗主|掌門/.test(role)) return "elder";
+  if (companion) return "player_front";
+  return "envoy";
+}
+// 敵人紅染版 envoy（離屏一次，唔逐 frame 做 source-atop）
+let enemySprite: HTMLCanvasElement | null = null;
+function drawEnemySprite(g: CanvasRenderingContext2D, cx: number, bottomY: number, size: number): boolean {
+  if (!sheetReady) return false;
+  if (!enemySprite) {
+    enemySprite = document.createElement("canvas");
+    enemySprite.width = SPRITE_CELL; enemySprite.height = SPRITE_CELL;
+    const eg = enemySprite.getContext("2d") as CanvasRenderingContext2D;
+    const idx = spriteIndex.get("envoy") as number;
+    eg.drawImage(sheetImg, (idx % SPRITE_COLS) * SPRITE_CELL,
+      Math.floor(idx / SPRITE_COLS) * SPRITE_CELL, SPRITE_CELL, SPRITE_CELL, 0, 0, SPRITE_CELL, SPRITE_CELL);
+    eg.globalCompositeOperation = "source-atop";
+    eg.fillStyle = "rgba(150,34,26,0.42)";
+    eg.fillRect(0, 0, SPRITE_CELL, SPRITE_CELL);
+  }
+  g.save();
+  g.translate(cx, 0); g.scale(-1, 1);
+  g.drawImage(enemySprite, -size / 2, bottomY - size, size, size);
+  g.restore();
+  return true;
+}
+
 // Tile sprite 快取：每種 tile/variant 只畫一次，chunk 烘焙變 drawImage 拼貼，
 // 手機烘焙由幾十 ms 跌到幾 ms。
 const tileSpriteCache = new Map<string, HTMLCanvasElement>();
-function tileSprite(tile: Tile, seed: number, wx: number, wy: number): HTMLCanvasElement {
+function tileSprite(tile: Tile, seed: number, wx: number, wy: number, interior = false): HTMLCanvasElement {
   // key 必須含 seed + 細節桶：drawTile 用 hash2(seed,wx,wy) 決定細節，
   // 舊 key 只用 kind:variant:feature，第一格決定全圖同類細節、換 seed 唔清。
   // 細節量化做 8 桶兼用桶座標畫，cache 有界又保留變化。
+  // sheetGen：sprite sheet 載入前烘焙嘅程序版要失效；interior：室內地板用木紋，
+  // 同大世界同 kind 唔可以共用 cache。
   const detail = Math.floor(hash2(seed, wx, wy, 999) * 8);
-  const key = `${seed}:${tile.kind}:${tile.variant}:${tile.feature ?? ""}:${detail}`;
+  const parity = (Math.abs(wx) & 1) | ((Math.abs(wy) & 1) << 1);
+  const key = `${sheetGen}:${interior ? "in" : "out"}:${seed}:${tile.kind}:${tile.variant}:${tile.feature ?? ""}:${detail}:${parity}`;
   let sprite = tileSpriteCache.get(key);
   if (!sprite) {
     sprite = document.createElement("canvas");
-    sprite.width = BAKE_TILE; sprite.height = BAKE_TILE;
+    // 2×2 格畫布：地面格喺底邊置中，樹冠/攤檔/燈籠 sprite 可以向上溢出唔俾裁
+    sprite.width = BAKE_TILE * 2; sprite.height = BAKE_TILE * 2;
     const g = sprite.getContext("2d") as CanvasRenderingContext2D;
-    drawTile(g, tile, 0, 0, seed, detail * 17 + tile.variant, detail * 29 + 3);
+    drawTile(g, tile, BAKE_TILE / 2, BAKE_TILE, seed, detail * 17 + tile.variant, detail * 29 + 3, interior, parity);
     tileSpriteCache.set(key, sprite);
     if (tileSpriteCache.size > 640) {
       const first = tileSpriteCache.keys().next().value as string;
@@ -66,23 +175,153 @@ function overlayKey(overlay: Record<string, string>): string {
 }
 function bakeChunk(seed: number, cx: number, cy: number, overlay: Record<string, string>): HTMLCanvasElement {
   const c = document.createElement("canvas");
-  c.width = CHUNK * BAKE_TILE; c.height = CHUNK * BAKE_TILE;
+  // 四邊留一格 margin：chunk 邊緣嘅樹冠/建築 sprite 溢出唔俾裁，拼貼時重疊對齊
+  const M = BAKE_TILE;
+  c.width = CHUNK * BAKE_TILE + M * 2; c.height = CHUNK * BAKE_TILE + M * 2;
   const g = c.getContext("2d") as CanvasRenderingContext2D;
   const chunk = chunkAt(seed, cx, cy, overlay);
   for (let ly = 0; ly < CHUNK; ly++) {
     for (let lx = 0; lx < CHUNK; lx++) {
       const tile = chunk.tiles[ly * CHUNK + lx] as Tile;
       g.drawImage(tileSprite(tile, seed, cx * CHUNK + lx, cy * CHUNK + ly),
-        lx * BAKE_TILE, ly * BAKE_TILE);
+        lx * BAKE_TILE + M - BAKE_TILE / 2, ly * BAKE_TILE + M - BAKE_TILE);
+    }
+  }
+  // 建築 sprite post-pass：成棟按類型貼圖，錨點喺門口底邊。
+  // 掃描範圍擴出 chunk 外 3 格，跨界建築喺相鄰 chunk 以同一世界座標重畫，
+  // 各自裁切，拼埋無縫；未載入 sheet 就保留程序屋頂/牆身。
+  if (sheetReady) {
+    const doors: { wx: number; wy: number; label: string }[] = [];
+    // chunk 內門口直接用已生成 tiles；只掃四邊外擴帶（跨界建築），唔全圖 tileAt
+    for (let ly = 0; ly < CHUNK; ly++) {
+      for (let lx = 0; lx < CHUNK; lx++) {
+        const tile = chunk.tiles[ly * CHUNK + lx] as Tile;
+        if (tile.kind === "door" && tile.feature?.startsWith("door:")) {
+          doors.push({ wx: cx * CHUNK + lx, wy: cy * CHUNK + ly, label: tile.feature.slice(5) });
+        }
+      }
+    }
+    for (let wy = cy * CHUNK - 3; wy < (cy + 1) * CHUNK + 3; wy++) {
+      for (let wx = cx * CHUNK - 4; wx < (cx + 1) * CHUNK + 4; wx++) {
+        if (wx >= cx * CHUNK && wx < (cx + 1) * CHUNK && wy >= cy * CHUNK && wy < (cy + 1) * CHUNK) continue;
+        const tile = tileAt(seed, wx, wy, overlay);
+        if (tile.kind === "door" && tile.feature?.startsWith("door:")) {
+          doors.push({ wx, wy, label: tile.feature.slice(5) });
+        }
+      }
+    }
+    doors.sort((a, b) => a.wy - b.wy);
+    for (const d of doors) {
+      const ref = buildingRefAt(seed, d.wx, d.wy);
+      const bw = ((ref?.w ?? 3) + 0.9) * BAKE_TILE;
+      const centerX = ((ref ? ref.bx + ref.w / 2 : d.wx + 0.5) - cx * CHUNK) * BAKE_TILE + M;
+      const bottomY = (d.wy + 1 - cy * CHUNK) * BAKE_TILE + M;
+      drawSprite(g, buildingSprite(d.label), centerX, bottomY, bw, bw);
+      // 門口金色提示點（可入）
+      g.fillStyle = "rgba(201,164,92,0.95)";
+      g.beginPath();
+      g.arc((d.wx + 0.5 - cx * CHUNK) * BAKE_TILE + M, bottomY - 3, 2.6, 0, 7);
+      g.fill();
     }
   }
   return c;
 }
 
-function drawTile(g: CanvasRenderingContext2D, t: Tile, px: number, py: number, seed: number, wx: number, wy: number) {
+function drawTile(g: CanvasRenderingContext2D, t: Tile, px: number, py: number, seed: number, wx: number, wy: number, interior = false, parity = 0) {
   const S = BAKE_TILE, v = t.variant;
   const base = (color: string) => { g.fillStyle = color; g.fillRect(px, py, S, S); };
   const rnd = (salt: number) => hash2(seed, wx, wy, salt);
+  // ── Sprite sheet 貼圖路徑（載入成功先行；唔得跌返下面程序繪製）──
+  if (sheetReady) {
+    const cx = px + S / 2, bottom = py + S + 2;
+    // 鏡像拼貼：按真實格座標奇偶翻轉，相鄰格邊緣必然吻合，唔出棋盤接縫
+    const flipSeed = parity;
+    if (interior) {
+      // 室內：木地板做底，牆身木紋壓暗，家具保留程序形狀但企喺木地板上
+      if (t.kind === "plaza" || t.kind === "stone") { drawSpriteFill(g, "wood_floor", px, py, S, S, flipSeed); return; }
+      if (t.kind === "building") {
+        drawSpriteFill(g, "wood_floor", px, py, S, S, flipSeed);
+        g.fillStyle = "rgba(52,34,18,0.55)"; g.fillRect(px, py, S, S);
+        g.fillStyle = "rgba(201,164,92,0.5)"; g.fillRect(px, py + S - 3, S, 3);
+        return;
+      }
+      if (t.kind === "door") {
+        drawSpriteFill(g, "wood_floor", px, py, S, S, flipSeed);
+        g.fillStyle = PAL.door; g.fillRect(px + 9, py + 4, 14, S - 4);
+        g.fillStyle = PAL.gold; g.beginPath(); g.arc(px + 20, py + 18, 1.8, 0, 7); g.fill();
+        return;
+      }
+      if (t.kind === "herb") {
+        drawSpriteFill(g, "wood_floor", px, py, S, S, flipSeed);
+        drawSprite(g, "bamboo", cx, bottom, S * 1.1, S * 1.1);
+        return;
+      }
+      // stall/sign/field 家具：先鋪木地板，再跌落程序家具（base 改木色）
+      drawSpriteFill(g, "wood_floor", px, py, S, S, flipSeed);
+    } else {
+      switch (t.kind) {
+        case "grass": case "grass2": case "herb": {
+          drawSpriteFill(g, "grass", px, py, S, S, flipSeed);
+          // 統一色罩壓低格與格之間深淺差，接近連續草地
+          g.fillStyle = "rgba(86,138,78,0.20)"; g.fillRect(px, py, S, S);
+          if (t.kind === "grass2") { g.fillStyle = "rgba(28,66,38,0.24)"; g.fillRect(px, py, S, S); }
+          if (t.kind === "herb") {
+            for (let i = 0; i < 5; i++) {
+              const x = px + 7 + rnd(80 + i) * 20, y = py + 9 + rnd(85 + i) * 18;
+              g.fillStyle = PAL.herb; g.beginPath(); g.arc(x, y, 3, 0, 7); g.fill();
+              g.fillStyle = "#d8ffd8"; g.beginPath(); g.arc(x - 1, y - 1, 1.3, 0, 7); g.fill();
+            }
+          }
+          if (t.feature === "beast-tracks") {
+            g.fillStyle = "rgba(60,44,28,0.65)";
+            for (let i = 0; i < 3; i++) { g.beginPath(); g.ellipse(px + 8 + i * 8, py + 12 + (i % 2) * 9, 3, 2.1, 0.6, 0, 7); g.fill(); }
+          }
+          return;
+        }
+        case "forest":
+          drawSpriteFill(g, "grass", px, py, S, S, flipSeed);
+          g.fillStyle = "rgba(86,138,78,0.20)"; g.fillRect(px, py, S, S);
+          drawSprite(g, "pine", cx, bottom, S * 1.65, S * 1.65);
+          return;
+        case "bamboo":
+          drawSpriteFill(g, "grass", px, py, S, S, flipSeed);
+          g.fillStyle = "rgba(86,138,78,0.20)"; g.fillRect(px, py, S, S);
+          drawSprite(g, "bamboo", cx, bottom, S * 1.5, S * 1.5);
+          return;
+        case "path": case "stone": case "plaza":
+          drawSpriteFill(g, "stone_path", px, py, S, S, flipSeed);
+          if (t.kind === "path") { g.fillStyle = "rgba(196,158,96,0.28)"; g.fillRect(px, py, S, S); }
+          return;
+        case "water":
+          drawSpriteFill(g, "water", px, py, S, S, flipSeed);
+          return;
+        case "rock": case "cliff":
+          drawSpriteFill(g, "grass", px, py, S, S, flipSeed);
+          g.fillStyle = "rgba(86,138,78,0.20)"; g.fillRect(px, py, S, S);
+          drawSprite(g, "rock", cx, bottom, S * (t.kind === "cliff" ? 1.7 : 1.35), S * (t.kind === "cliff" ? 1.7 : 1.35));
+          return;
+        case "roof":
+          drawSpriteFill(g, "roof_tiles", px, py, S, S, flipSeed);
+          return;
+        case "building": case "door":
+          // 成棟建築 sprite 喺 bakeChunk post-pass 蓋上嚟，底下鋪石地
+          if (t.feature === "player-building") drawSpriteFill(g, "roof_tiles", px, py, S, S, flipSeed);
+          else drawSpriteFill(g, "stone_path", px, py, S, S, flipSeed);
+          return;
+        case "stall":
+          drawSpriteFill(g, "stone_path", px, py, S, S, flipSeed);
+          drawSprite(g, "market_stall", cx, bottom, S * 1.6, S * 1.6);
+          return;
+        case "sign":
+          drawSpriteFill(g, "grass", px, py, S, S, flipSeed);
+          g.fillStyle = "rgba(86,138,78,0.20)"; g.fillRect(px, py, S, S);
+          drawSprite(g, "stone_lantern", cx, bottom, S * 1.25, S * 1.25);
+          return;
+        default:
+          break; // field/sand/snow/gate/ruin 保留程序繪製
+      }
+    }
+  }
   switch (t.kind) {
     case "grass": case "grass2": {
       base((t.kind === "grass" ? PAL.grass : PAL.grass2)[v] as string);
@@ -206,7 +445,7 @@ function drawTile(g: CanvasRenderingContext2D, t: Tile, px: number, py: number, 
       break;
     }
     case "stall": {
-      base(PAL.stone);
+      if (!(interior && sheetReady)) base(PAL.stone);
       g.fillStyle = "#7a5a38"; g.fillRect(px + 5, py + 20, S - 10, 13);
       for (let i = 0; i < 4; i++) {
         g.fillStyle = i % 2 ? "#f2e7cf" : PAL.roof2;
@@ -219,7 +458,7 @@ function drawTile(g: CanvasRenderingContext2D, t: Tile, px: number, py: number, 
       break;
     }
     case "sign": {
-      base(PAL.grass[v] as string);
+      if (!(interior && sheetReady)) base(PAL.grass[v] as string);
       g.fillStyle = "#6b4a2f"; g.fillRect(px + 18, py + 16, 4, 20);
       g.fillStyle = "#8a6b45"; g.fillRect(px + 8, py + 5, 24, 13);
       g.fillStyle = "#f2e7cf"; g.font = "bold 9px serif"; g.textAlign = "center";
@@ -300,6 +539,19 @@ function drawPerson(
   }
 }
 
+// Sprite 人物：腳底錨點 + 行走 bob + 影；sheet 未載入回 false，呼叫方跌返 drawPerson
+function drawPersonSprite(
+  g: CanvasRenderingContext2D, name: SpriteName, sx: number, feetY: number,
+  tilePx: number, moving: boolean, t: number, flip = false,
+): boolean {
+  if (!sheetReady) return false;
+  const size = tilePx * 1.5;
+  const bob = moving ? Math.abs(Math.sin(t * 10)) * tilePx * 0.05 : Math.sin(t * 2) * tilePx * 0.012;
+  g.fillStyle = "rgba(20,30,25,0.30)";
+  g.beginPath(); g.ellipse(sx, feetY + 2, tilePx * 0.3, tilePx * 0.1, 0, 0, 7); g.fill();
+  return drawSprite(g, name, sx, feetY - bob, size, size, flip);
+}
+
 function label(g: CanvasRenderingContext2D, text: string, sx: number, sy: number, accent = false) {
   g.font = "600 11px system-ui, sans-serif";
   const w = g.measureText(text).width + 10;
@@ -361,6 +613,7 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
       : { x: s.map.player.x, y: s.map.player.y },
     sendAt: 0,
     flip: false, moving: false,
+    facing: "front" as "front" | "back" | "left" | "right",
     camX: s.map.interior ? s.map.interior.ix : s.map.player.x,
     camY: s.map.interior ? s.map.interior.iy : s.map.player.y,
     bakeCache: new Map<string, HTMLCanvasElement>(),
@@ -518,6 +771,8 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
           if (walkAt(Math.round(w.px), Math.round(ny))) w.py = ny;
           w.moving = true;
           if (mx !== 0) w.flip = mx < 0;
+          w.facing = Math.abs(mx) > Math.abs(my)
+            ? (mx < 0 ? "left" : "right") : (my < 0 ? "back" : "front");
           sendMove();
         } else if (w.path.length > 0) {
           const next = w.path[0] as { x: number; y: number };
@@ -531,6 +786,8 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
           } else {
             w.px += (dx / dist) * speed; w.py += (dy / dist) * speed;
             if (dx !== 0) w.flip = dx < 0;
+            w.facing = Math.abs(dx) > Math.abs(dy)
+              ? (dx < 0 ? "left" : "right") : (dy < 0 ? "back" : "front");
           }
           w.moving = true;
         }
@@ -554,8 +811,8 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
           for (let x = 0; x < INTERIOR_W; x++) {
             const tile = interiorTileAt(kind, x, y);
             const { sx, sy } = toScreen(x - 0.5, y - 0.5);
-            g.drawImage(tileSprite(tile, st.map.seed, x + st.map.interior.bx, y + st.map.interior.by),
-              sx, sy, tilePx, tilePx);
+            g.drawImage(tileSprite(tile, st.map.seed, x + st.map.interior.bx, y + st.map.interior.by, true),
+              sx - tilePx / 2, sy - tilePx, tilePx * 2, tilePx * 2);
             if (tile.feature === "interact") {
               g.strokeStyle = PAL.gold; g.lineWidth = 2;
               g.beginPath(); g.arc(sx + tilePx / 2, sy + tilePx / 2, tilePx * 0.34 + Math.sin(t * 4) * 2, 0, 7); g.stroke();
@@ -579,7 +836,7 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
       const ovKey = overlayKey(st.map.overlay);
       for (let cy = cy0; cy <= cy1; cy++) {
         for (let cx = cx0; cx <= cx1; cx++) {
-          const key = `${st.map.seed}:${cx},${cy}:${ovKey}`;
+          const key = `${sheetGen}:${st.map.seed}:${cx},${cy}:${ovKey}`;
           let baked = w.bakeCache.get(key);
           if (!baked) {
             const t0 = performance.now();
@@ -592,7 +849,8 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
             }
           }
           const { sx, sy } = toScreen(cx * CHUNK - 0.5, cy * CHUNK - 0.5);
-          g.drawImage(baked, sx, sy, CHUNK * tilePx, CHUNK * tilePx);
+          // baked 含四邊一格 margin
+          g.drawImage(baked, sx - tilePx, sy - tilePx, (CHUNK + 2) * tilePx, (CHUNK + 2) * tilePx);
         }
       }
 
@@ -674,25 +932,31 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
         }
         const { sx, sy } = toScreen(pos.x, pos.y);
         if (sx < -60 || sx > vw + 60 || sy < -70 || sy > vh + 40) return;
-        const elder = /長老|院主|村長|伯/.test(st.npcs.find((x) => x.id === n.id)?.role ?? "");
+        const role = st.npcs.find((x) => x.id === n.id)?.role ?? "";
+        const elder = /長老|院主|村長|伯/.test(role);
         drawList.push({
           sx, sy,
           draw: () => {
-            drawPerson(g, sx, sy + tilePx * 0.32, tilePx / 40, robeOf(n.id, n.companion),
-              { moving, t: t + idx * 0.7, flip: pos.flip, elder });
-            label(g, n.name, sx, sy - tilePx * 0.62);
+            const sprited = drawPersonSprite(g, npcSprite(n.name, role, n.companion),
+              sx, sy + tilePx * 0.34, tilePx, moving, t + idx * 0.7, pos.flip);
+            if (!sprited) {
+              drawPerson(g, sx, sy + tilePx * 0.32, tilePx / 40, robeOf(n.id, n.companion),
+                { moving, t: t + idx * 0.7, flip: pos.flip, elder });
+            }
+            const labelDy = sprited ? 1.26 : 0.62;
+            label(g, n.name, sx, sy - tilePx * labelDy);
             if (n.seekPlayer && !st.combat) {
               g.fillStyle = PAL.gold;
-              g.beginPath(); g.arc(sx + 16, sy - tilePx * 0.78, 8, 0, 7); g.fill();
+              g.beginPath(); g.arc(sx + 16, sy - tilePx * (labelDy + 0.16), 8, 0, 7); g.fill();
               g.fillStyle = PAL.ink; g.font = "bold 11px system-ui"; g.textAlign = "center"; g.textBaseline = "middle";
-              g.fillText("!", sx + 16, sy - tilePx * 0.78 + 0.5);
+              g.fillText("!", sx + 16, sy - tilePx * (labelDy + 0.16) + 0.5);
             } else if (n.busy && n.present) {
               g.fillStyle = "rgba(244,239,226,0.9)"; g.font = "bold 11px system-ui";
-              g.textAlign = "center"; g.fillText("…", sx + 15, sy - tilePx * 0.72);
+              g.textAlign = "center"; g.fillText("…", sx + 15, sy - tilePx * (labelDy + 0.1));
             }
             if (n.injured) {
               g.fillStyle = PAL.seal; g.font = "bold 11px system-ui"; g.textAlign = "center";
-              g.fillText("傷", sx - 16, sy - tilePx * 0.72);
+              g.fillText("傷", sx - 16, sy - tilePx * (labelDy + 0.1));
             }
           },
         });
@@ -706,18 +970,31 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
           sx, sy,
           draw: () => {
             const c = st.combat as NonNullable<GameState["combat"]>;
-            drawPerson(g, sx, sy + tilePx * 0.34, (tilePx / 40) * 1.18, "#5e2620",
-              { moving: false, t, flip: true, enemy: true });
-            label(g, `${c.enemyName} · ${c.enemyRealm}`, sx, sy - tilePx * 0.85, true);
+            const sprited = sheetReady
+              && drawEnemySprite(g, sx, sy + tilePx * 0.36, tilePx * 1.65);
+            if (!sprited) {
+              drawPerson(g, sx, sy + tilePx * 0.34, (tilePx / 40) * 1.18, "#5e2620",
+                { moving: false, t, flip: true, enemy: true });
+            }
+            const labelDy = sprited ? 1.48 : 0.85;
+            const barDy = sprited ? 1.34 : 0.72;
+            label(g, `${c.enemyName} · ${c.enemyRealm}`, sx, sy - tilePx * labelDy, true);
             const bw = 74;
             g.fillStyle = "rgba(24,36,44,0.75)";
-            g.beginPath(); g.roundRect(sx - bw / 2, sy - tilePx * 0.72, bw, 13, 6); g.fill();
+            g.beginPath(); g.roundRect(sx - bw / 2, sy - tilePx * barDy, bw, 13, 6); g.fill();
             g.fillStyle = PAL.seal;
-            g.fillRect(sx - bw / 2 + 2, sy - tilePx * 0.72 + 2, (bw - 4) * Math.max(0, c.enemyHp / Math.max(1, c.enemyMaxHp)), 4);
+            g.fillRect(sx - bw / 2 + 2, sy - tilePx * barDy + 2, (bw - 4) * Math.max(0, c.enemyHp / Math.max(1, c.enemyMaxHp)), 4);
             g.fillStyle = PAL.gold;
-            g.fillRect(sx - bw / 2 + 2, sy - tilePx * 0.72 + 8, (bw - 4) * Math.max(0, (c.poise ?? 0) / Math.max(1, c.poiseMax ?? 1)), 3);
-            // 部位熱區（撳地圖敵人部位選目標）
-            const parts: { id: PartId; label: string; dx: number; dy: number }[] = [
+            g.fillRect(sx - bw / 2 + 2, sy - tilePx * barDy + 8, (bw - 4) * Math.max(0, (c.poise ?? 0) / Math.max(1, c.poiseMax ?? 1)), 3);
+            // 部位熱區（撳地圖敵人部位選目標；dy 同 handleTap 一致，跟 sprite 身高）
+            const parts: { id: PartId; label: string; dx: number; dy: number }[] = sprited ? [
+              { id: "head", label: "頭", dx: 0, dy: -1.02 },
+              { id: "arm_L", label: "手", dx: -0.45, dy: -0.62 },
+              { id: "torso", label: "軀", dx: 0, dy: -0.58 },
+              { id: "dantian", label: "丹", dx: 0, dy: -0.32 },
+              { id: "leg_L", label: "腳", dx: -0.2, dy: 0.08 },
+              { id: "leg_R", label: "腳", dx: 0.2, dy: 0.08 },
+            ] : [
               { id: "head", label: "頭", dx: 0, dy: -0.52 },
               { id: "arm_L", label: "手", dx: -0.42, dy: -0.18 },
               { id: "torso", label: "軀", dx: 0, dy: -0.14 },
@@ -753,9 +1030,14 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
           draw: () => {
             g.strokeStyle = "rgba(201,164,92,0.85)"; g.lineWidth = 2;
             g.beginPath(); g.ellipse(sx, sy + tilePx * 0.34, tilePx * 0.34, tilePx * 0.13, 0, 0, 7); g.stroke();
-            drawPerson(g, sx, sy + tilePx * 0.34, tilePx / 40, PAL.jade,
-              { moving: w.moving, t, flip: w.flip });
-            label(g, st.playerName, sx, sy - tilePx * 0.62);
+            const facingSprite = (`player_${w.facing}`) as SpriteName;
+            const sprited = drawPersonSprite(g, facingSprite, sx, sy + tilePx * 0.36,
+              tilePx, w.moving, t);
+            if (!sprited) {
+              drawPerson(g, sx, sy + tilePx * 0.34, tilePx / 40, PAL.jade,
+                { moving: w.moving, t, flip: w.flip });
+            }
+            label(g, st.playerName, sx, sy - tilePx * (sprited ? 1.26 : 0.62));
           },
         });
       }
@@ -852,7 +1134,11 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
     // 戰鬥：撳敵人部位熱區
     if (s.combat) {
       const ex = w.px + 2.4, ey = w.py;
-      const parts: { id: PartId; dx: number; dy: number }[] = [
+      const parts: { id: PartId; dx: number; dy: number }[] = sheetReady ? [
+        { id: "head", dx: 0, dy: -1.02 }, { id: "arm_L", dx: -0.45, dy: -0.62 },
+        { id: "torso", dx: 0, dy: -0.58 }, { id: "dantian", dx: 0, dy: -0.32 },
+        { id: "leg_L", dx: -0.2, dy: 0.08 }, { id: "leg_R", dx: 0.2, dy: 0.08 },
+      ] : [
         { id: "head", dx: 0, dy: -0.52 }, { id: "arm_L", dx: -0.42, dy: -0.18 },
         { id: "torso", dx: 0, dy: -0.14 }, { id: "dantian", dx: 0, dy: 0.12 },
         { id: "leg_L", dx: -0.2, dy: 0.34 }, { id: "leg_R", dx: 0.2, dy: 0.34 },
