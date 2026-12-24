@@ -1,0 +1,90 @@
+# Data Plan
+
+## Context provenance
+- `不如move去一個新嘅獨立空間啦`（verbatim build request；新空間獨立存檔，舊「LLM文字冒險引擎」同舊存檔唔郁）
+- `傳統 RPG engine 做主體決定遊戲性，LLM 只係其中一個 feature 負責敘事同 NPC 對白；世界自我生長、自由度極高`（parent 許願 handoff；決定 deterministic engine + LLM narration 架構）
+- `開局沿用長風同揚海青梅竹馬轉生保留前世記憶、棲雲院測靈根前夕，揚海私聊面板保留（私下主人/三花，人前長風/揚海，私聊唔改世界）`（parent handoff；開局設定同私聊邊界）
+- `手機劇情優先、底 nav 貼底、外層唔 scroll 盒內 scroll、對白自然完整廣東話、唔替玩家講關鍵說話`（parent handoff；UI 同敘事約束）
+- `clean reviewer 淨睇補丁同相關已鎖歷史，審一致性同查重` 同 `導演干預層：系統偵測停滯，分級出手`（parent conversation；世界補丁鎖死前校驗、反死胡同機制）
+- `隱藏世界歸系統管，試煉規則預先鎖死，奇遇靠系統排程，無線索自創嘅聖地唔會被作真`（parent conversation；隱藏真相同玩家主張唔變事實）
+- `回應自動分區……之後改返書面語。允許開唔同存檔同埋customize每個新嘅game。推進劇情嘅features做得好啲，要方便又唔會太突兀`（2026-12-23 verbatim edit request；主劇情分區及書面語、多存檔、自訂開局、推進劇情）
+- `私聊揚海保持廣東話口語` 同 `自訂開局再放寬啲先開工`（2026-12-23 verbatim follow-ups；私聊例外、六模板放寬版自訂開局）
+- DeepSeek 設計來源：`~/workspace/xiu-xian-rpg-upgrade/SPEC.md`、`SPEC-CUSTOM-V2.md`，並以同目錄 `QA-NOTES.md`、`QA-NOTES-V2.md`、`DECISIONS.md` 修正優先；SPEC-CUSTOM-V2 取代 SPEC 第 5 節。設計只作實作規格，遊戲事實仍由 deterministic engine 裁決。
+
+## Tested sources
+### ctx.inference.complete（LLM 敘事/對白/私聊）
+**Used by**: `act`（敘事生成）、`privateChat`（揚海私聊）、世界補丁提案
+**Test command**: `timeout 90 bun /opt/muse/assets/spaces/ts-runtime/dist/probe-ctx.js < /tmp/probe2.ts`（snippet 用全域 `z` 同 `ctx.inference.complete`，schema `{narration: z.string()}`）
+**Sample output**: `{"narration":"明日就要喺棲雲院測靈根，少年今晚企喺月色之下，默默望住青梅竹馬嘅背影，心知過咗今晚，兩個人嘅命運可能就再唔一樣。"}`（約 2.9s，自然廣東話）
+**Processing**: Engine 先裁決（intent 解析、seeded RNG、數值/掉落/戰鬥/突破），LLM 只收到已裁決事實切片加知情邊界，負責寫敘事同 NPC 對白；LLM 輸出唔可以直接改數值。世界生長提案經 deterministic validator（registry 查重、境界/成本/一致性校驗）先鎖死入世界。LLM 失敗時用 engine 模板敘事兜底，遊戲照行。
+
+### 生成插圖（開局水墨橫幅）
+**Used by**: client build-time asset（`client/src/assets/`）
+**Test command**: build 階段用 `media.image_gen` 生成水墨風雲海宗門插圖（無文字、無 logo），`muse.read` 驗收後先 import
+**Sample output**: 待 build 生成驗收；唔合格就棄用，UI 唔依賴佢運作
+**Processing**: 只做裝飾橫幅，唔冒充真實地點相片。
+
+## Long-term data behavior
+- **Refresh policy**: 無外部即時數據，唔設 schedule；所有狀態由玩家行動驅動。
+- **Growth**: 世界 registry（地點/NPC/勢力/功法/神通/物品）隨探索同自創增生，鎖死後成為 canon，查重防雙胞胎；回合 log 持續增長。
+- **Ordering**: 劇情按回合序；傳聞/聲望按事件時間。
+- **Time semantics**: 遊戲內時辰/日數由 engine 推進（行動耗時），唔跟現實時鐘；存檔時間用 viewer-local 顯示。
+- **存檔/回朔**: 每回合存完整 state snapshot，回朔還原全 backend 狀態並截斷之後回合；新開局要確認，舊空間存檔完全唔掂。
+- **裁決管線（2026-12-23 重構）**: 理解/判斷/敘述分開。理解=確定性白名單 parser（宣稱≠事實，唔用 LLM 翻譯意圖）；判斷=平鋪 action requires/cost/resolve/effects 原子交易，唯一改 state 入口，唔起圖引擎唔起雙帳本；敘述=LLM 只食 state snapshot+已入帳事實+意圖標籤，唔食玩家原文同歷史敘事。default-deny：未知/未註冊/條件唔夠零狀態變化（hash 不變），拒絕俾缺失條件同補救。對抗回歸 48 項喺 `tests/engine-fuzz.ts`（`bun tests/engine-fuzz.ts` 重跑），改 engine 後必須全過先交貨。
+
+- **分區與書面語（2026-12-23）**：新回合以 scene/dialogue/action/event/system 五種 block 保存及渲染；LLM 只輸出前三種，event/system 由引擎生成，違規或失敗用引擎 fallback，唔顯示 raw JSON。主劇情、NPC 對白、UI、線索同提示用繁體書面語（清簡預設、可選典雅）；舊歷史原文保留作 legacy 卡。私聊揚海係唯一語言例外，新訊息保持自然廣東話口語，所有存檔保留入口，唔改世界狀態、唔劇透未解鎖內容。
+- **多存檔遷移（2026-12-23）**：舊單存檔遷移成 legacy 存檔，turns/private messages 按 save_id 隔離；migration 在改動前把原 state、歷史、私聊寫入 `migration_backups` 唯讀快照。存檔可切換、改名、複製、刪除入 7 日回收站及復原；每個存檔的狀態、歷史、私聊與設定獨立。
+- **自訂開局與推進劇情（2026-12-23）**：六模板（棲雲院、山村、坊市、世家、散修、邊境）、七 preset、8 點命格點由前後端共用 catalog 驗證；起始境界最高煉氣三層並強制根基不穩，自由文字只映射目錄選項，作弊要求拒絕。推進只做建議 chip（填入唔自動送出）、玩家主動時辰推進、已知線索、卡關提示、前情提要，唔自動代打或代選。
+
+## Rejected approaches
+- **Tried**: 純 LLM wrapper（一個 prompt 加聊天框）
+  **Why rejected**: 玩家把口改世界、數值穿崩、死胡同迎合——正係主人要超越嘅嘢。
+- **Tried**: 搬舊空間存檔入嚟
+  **Why rejected**: 主人明講舊空間同舊存檔唔郁，新空間獨立存檔，開局沿用設定重新開始。
+- `然後揚海都可以set，有啲局我想自己爽`（2026-12-23 verbatim edit request；揚海逐存檔三檔設定）
+- **揚海設定（2026-12-23）**：逐存檔三檔——(1) 揚海同行＋私聊（經典棲雲院 preset 預設，揚海取代同行者位置）、(2) 只私聊（其他 preset 預設，世界內唔同行、其他同行者照舊、棲雲院預設同行者改獨行）、(3) 完全獨行（世界內冇揚海出場、冇私聊入口、底 nav 唔顯示揚海 tab、敘事/建議/提示唔提揚海，並取消同行者）。preset 卡寫明預設兼可改選，進階自訂同角色設定隨時可改；獨行唔返還命格點、無額外獎勵。現有存檔無此欄位時按原狀推斷（同行者係揚海=同行＋私聊，其餘=只私聊；舊棲雲院 alternate/獨行存檔揚海原本喺世界出場，保留到玩家親自改設定）。改做完全獨行唔刪私聊歷史（server 唔下發、chat action 拒絕），改返開啟即睇得返；私聊開住照舊廣東話口語、唔改世界狀態。
+- `駁 DeepSeek 官方 API`（2026-12-24 verbatim；太慢，換 DeepSeek 主力，唔用 OpenCode Go）
+- **DeepSeek 官方 API（2026-12-24）**：POST https://api.deepseek.com/chat/completions，Bearer key，model `deepseek-flash`，`thinking:{type:"disabled"}`，`response_format:json_object`，timeout 25 秒。敘事/私聊主力；失敗/超時/無 key 跌返平台 `ctx.inference`（timeout 30 秒），再失敗引擎 fallback，回合不卡死。事實守衛保留，違規重試只限嚴重違規、全程最多一次；普通回合 120–260 字、重大 260–420 字。
+- **Key 儲存**：平台 SDK 無專用 secret 保險箱（查證 Ctx 只有 db/blobs/inference/tool/agent/privileged）；key 經角色設定頁 password 欄入（唔經 chat），AES-GCM 加密存 app_meta、永不返 client、只顯示尾碼；只有主人（ctx.viewer.isOwner）可設定/清除/測試及使用 key，分享使用者跌返平台敘事。Master key 與密文同存 DB，只防明文外洩，UI 老實說明並建議專用 key+用量上限。設定時即時測試，401/403 拒存。
+- **速度/增量**：act/advanceTime/chatYanghai 改增量回應（只回新回合/新訊息+狀態），唔重傳全部歷史；每回合 meta block 記錄 provider/耗時/重試次數/ fallback 原因，私聊顯示來源耗時。Mock 測試 `tests/deepseek.ts`（請求格式/解析/401/加密往返）。
+- `可以啊，完成之後做上面提及過嘅所有tests，確保deepseek嘅提議係正確`（2026-12-24 verbatim；全套 engine-first 實作加 tests）
+- **Engine-first 全套（2026-12-24）**：設計來源 `~/workspace/xiu-xian-rpg-combat/MASTER-DESIGN.md`。新增 `server/src/systems.ts` 純函數層（hardcoded 戰鬥 strike/威壓×0.85可抵銷/護體3傷1氣/神器封頂、recipe 五 primitive+canonical hash、物品 canonical key 去重+意義掛 instance、市場飽和+買家上限、失敗 L0–L3、Minecraft seed 區域懶展開+壓力場秘境+清空痕跡、錨點事件、狀態分歧量度）；engine 接 generic/social/region/secret/seclusion/prep 意圖、戰鬥核心改 strike（冷卻/丹藥/逃跑/投降/毒）、賣出改市場飽和、worldTick（錨點/生意/種植/暴露追殺）；Narrator 加 referencedFactIndexes 驗證，commit 跟引擎、穿崩降級模板保留。QA 修正 DeepSeek 提議：原境界表每層+34% 令越一小境界勝率恒 0（Monte Carlo 實測），壓平至每層約+19–21% 後煉氣神器全準備打金丹勝率 15.2%、同境界平均 9.4 回合；壓力場 aura_need 用 0.1×tier 先同佢俾嘅數字吻合。Tests：`tests/systems.ts` 42 項逐項報數字（戰鬥 Monte Carlo/作弊11項/種花飽和/自由度十場景/counterfactual 分歧42%重疊58%/城鎮七階秘境0.03% vs 荒野90%/canonical 合併），連同舊 fuzz64/upgrade/deepseek 全過。未做：LLM Interpreter（保留確定性白名單 parser，零注入面，屬刻意偏離）、向量檢索/事件溯源（DeepSeek 自己列過度工程）。
+- **動態系統 Tab（2026-12-24）**：設計來源 `~/workspace/xiu-xian-rpg-combat/DYNAMIC-TABS.md`。SystemEntity 綁 world state，tab 係 read-through 視圖（MetricStrip/DataTable/LineChart/ActionBar/AgentRoster/EventLog 組件模板）；三層 gate（意圖分類→對話確認→資源裁決，講一句唔生 tab）；command registry 裁決所有 tab 操作；商店（補貨/定價clamp/請夥計/提取、每日銷售）、交易所（商號收益權、fair value anchor、每日結算±10% clamp、滑點+手續費、持倉披露、洗售偵測）、generic（注資/提取）、賭場/農莊自動生成 tab；手機 nav 加「系統」格+badge，上限收納/釘選/歸檔恢復。Tests 加 9 項：講一句唔生、確認+300靈石先生成、tab數字一致、撳掣走裁決、假command拒絕、交易所操縱淨蝕746靈石、價格clamp、上限歸檔。未做：真 order book 撮合（設計列過度工程，用 daily settle）、LLM 動態 schema（固定模板+generic fallback）。
+- `咁繼續進化！`（2026-12-24 verbatim；第二期五項目標）
+- **第二期進化（2026-12-24）**：新增 `server/src/evolution.ts`（訂單簿/DSL 沙盒/Interpreter 驗證/世界模擬純函數/延遲統計）+ `tests/evolution.ts` 42 項。(1) 戰鬥：大境界壓制（普通準備只抵銷一部分、神器/燃壽/敵傷真代價先抵銷晒）+準備加法遞減，練氣九打築基裸裝 0.0%、有準備 33.9%、神器全準備打金丹 14.4%、同境界 9.1 回合（Monte Carlo n=1000）。分歧：後果傳播鏈（NPC 壓縮記憶/勢力 agenda/傳聞失真/物價/道德）+stateFacts 全維度，三 bot 300 回合 pairwise 分歧 65–71%、重疊 29–35%（舊 42%）。敘事延遲：prompt 固定 prefix 食 cache、事實封頂 8 條、max_tokens 380/560、DeepSeek timeout 10s、平台 fallback 12s、逐回合記延遲 meta 顯示 p50/p95（真實數字要主人 key 在線先量到，tests 只驗統計同請求形狀）。(2) LLM Interpreter：確定性 parser 接唔住先 call DeepSeek 翻譯提案，白名單驗證目標/物品/數量、confidence<0.55 反問、flavor 唔影響裁決、注入 8/8 擋；怪句覆蓋 100%（模擬提案）、parser 同義覆蓋 17/17。(3) 交易所真 order book price-time 撮合+NPC 做市+限價掛單/取消+深度+K 線+持倉披露+洗售偵測；商店/農莊/情報網/賭場/宗門模板各有每日 tick 同操作；tab 可見上限 4。(4) Temporary codebase：三層漏斗 gate（data/recipe/dsl/reject）、受限 DSL 插件（data 規則、fuel/timeout、seeded、只 propose、ledger 守恆擋印錢同無中生有）、自動測試（靜態掃描+200 次守恆模擬+determinism）、候選 7 日/啟用 30 日續 3 次/轉正/封印/回滾快照；唔執行任意 code。(5) 世界模擬：NPC 記仇記恩主動搵玩家、勢力 agenda tick 完成換目標、傳聞傳播失真、物價供需指數、閉關/離開留痕可推斷。舊存檔新欄位 ensureWorld 補預設，揚海三檔/多存檔/私聊廣東話不變。未做：真 WASM/QuickJS 沙盒（用 host 解釋 DSL 代替，零任意 code）、LLM 生成插件規則（模板映射）、真實敘事 p50/p95 線上量度（要主人 key）。
+- `你身上少了十三塊靈石，是他們替你收著的，問過才知。三花wtf is this😭`（2026-12-24 verbatim；敘事幻覺事故修復）
+- **Fact guard 零容忍（2026-12-24）**：事故回合（存檔4第30回合）facts 只寫「不見了 13 靈石」，數字十三對得上，但「替你收著」代收事件同「問過才知」唔喺 facts，係 Narrator 幻覺；根源仲有引擎戰敗損失 flat roll(5,20) 冇講去向（15→2 靈石扣八成七）、書面語轉換漏「先醒/成晚/腫完」。修復：validateNarration 加代收/保管/可追回/欠債/承諾/損失去向/交易/昏迷 claim 規則、帶單位數字（靈石/丹藥/靈草/符/傷害/%/狀態分數，中文數字解析）必須喺 facts 出現、不在場已知 NPC 提及即違規；違規走原有重試一次帶清單、再唔得降級引擎模板，唔出街。引擎敗北損失改按身家比例（妖獸20%+0–3封頂150、搶掠35%、長老散落20%、白芷藥費15%、揚海唔取），事實講明去向同找不回；導演停滯唔再無故扣靈石。Regression 13 項入 tests/engine-fuzz.ts（原句/作數字/作人物/代收欠債承諾/未發生事件全擋，合法敘事放行），全套 tests 77+upgrade+systems+evolution+deepseek 全過。舊存檔歷史原文保留，唔改玩家數據。
+- `係呀呢啲問題唔應該出現😭`（2026-12-24 verbatim；fact guard 真零容忍＋exact 數值＋石頭消失）
+- **逐 block fact guard（2026-12-24）**：`validateNarrationBlocks` 逐 block 只對照自己嘅 `referencedFactIndexes`，唔再成段對全部 facts。涵蓋：已知人物不在場/不在所引用事實、新人物（姓氏+稱謂如王大爺、姓氏+名字+互動如李小明說道、無人在場時泛稱人物互動）、物品轉移/憑空出現/數量宣稱（送寶劍、塞玉佩、地上撿劍）、可觀察物品數字連中文數字逐筆歸因（數字喺其他 fact 出現唔算、增減方向相反都擋）、事件宣稱（送贈/明日來取/欠債/承諾/交易/昏迷/代收/可追回/擊殺/受傷/逃走/得知/拜入/發現）、抵達其他地點、缺填引用/引用不存在編號/引用錯位。違規即嚴重：重試一次帶違規清單（DeepSeek/平台 fallback 首試都帶），再唔得降級引擎模板，唔出街。合法風味對白（三日後再見、晚風花香、已知物品提及、相對狀態）放行。
+- **Exact 內部數值零容忍（2026-12-24）**：真氣/氣血/HP/靈力/靈石 exact/好感/聲望/心性/通緝/概率/百分比/傷害點數/狀態分數，就算同 facts 對得上都唔可以入敘事或 NPC 把口，exact 數只喺系統面板/event block 引擎顯示；敘事只講感受同相對狀態（真氣枯竭/恢復大半/錢袋輕了）。NPC 知識邊界：陌生人唔知玩家身家真氣 exact。實物件數（三粒丹）係可觀察，照所引用事實放行。Prompt 同 guard 雙重把關。
+- **同行者消失根源與修復（2026-12-24）**：根源係所有移動路徑（travel/區域移動/戰敗抬返鎮/測靈根）只改玩家 `locationId`，同行者（山村石頭等）從來唔跟，靜靜雞留喺原地冇事實冇痕跡。修復：`relocatePlayer` 統一所有 runtime 移動，同行者同場就跟隨並入帳事實（「石頭跟你一齊嚟到坊市」），分開咗就留去向痕跡（返去邊度搵得返）；`normalizeState` 為舊存檔 stranded 同行者補去向痕跡（唔擅自搬人、唔重複）。開局本地 NPC（陳伯/村長）留村屬正常，位置喺人物面板顯示、返村搵得返、問佢去向有交代。
+- **Tests（2026-12-24）**：engine-fuzz 110 項全過（新增逐 block 15 項、exact 數值 10 項、石頭跟隨/多回合/返村/舊存檔痕跡 7 項），upgrade/systems/evolution/deepseek 全過零失敗。
+- `戰鬥system有冇得整個engine？但係我又唔想犧牲自由度，不過而家嘅戰鬥都好無聊，有時仲要等個llm裁決system，更加拖慢節奏，又冇修仙小說嗰種戰鬥爽感`（2026-12-24 verbatim；戰鬥 engine 化）
+- 設計來源：`~/workspace/xiu-xian-rpg-combat/COMBAT-ENGINE.md`、`~/workspace/xiu-xian-rpg-combat/WEAKNESS-REACTION.md`（parent handoff 設計檔，實作規格；遊戲事實仍由 deterministic engine 裁決）。
+- **戰鬥 engine（2026-12-24）**：新增 `server/src/combat.ts` 純數值層（規則詞典自由輸入→ActionType+EffectVector、部位、破防 poise、連招、蓄勢、越階逆勢 stack 三層逆天威壓抵銷、底牌、圍觀 hype、戰後揚名、反應槽、敵人性格 AI 狂妄/謹慎/陰險/瘋狂含底牌/逃跑/求饒/假求饒/搖人/打斷連招）。`systems.ts` simulateDuel 同步新機制做 Monte Carlo，`engine.ts` resolveCombatRound 真遊戲共用公式。規則 miss 先由 actions 層 800ms DeepSeek Interpreter 出受限 EffectVector（strict schema、唔准出勝負/傷害），engine clamp；無 key/超時/低信心跌返通用即興招。
+- **即時結算+異步敘事**：戰鬥回合 commitTurn 走快速路徑，同步回引擎數值 facts+模板爽句+狀態變化，附 `narration_pending` block 同 `narrationPendingTurnId`；client 另 call `narrateTurn` 異步補寫分區敘事（fact guard 不變、exact 數值唔入敘事），唔阻塞下一招，補寫只改該回合唔掂存檔狀態，冪等。非戰鬥回合維持原阻塞敘事。
+- **部位/弱點/反應**：頭/軀幹/左右手/左右腳/丹田/經脈/法寶/坐騎獨立耐久護甲命中難度，階梯削弱（砍腳先手×0.9→0.7→0.5、重創唔可追擊、殘廢跌倒機率；砍手持械×0.45；丹田殘廢蓄勢×0.5+底牌封印），境界壓制部位傷害打折（越六小境界因子 0.28），同部位連打遞減、護住減半，丹藥修復非殘廢部位、殘廢戰鬥中不可逆。弱點知識 0未知→1疑似→2確認→3摸透，觀察/試探/情報/舊傷發現，publicState 遮罩未知舊傷同假求饒真相。反應槽+回合內時間軸（先手→主動作→反應窗口→追擊→結算），窗口亮起提示、決策係用唔用槽，唔做 QTE（倒計時只係視覺提示，過期無懲罰）。
+- **按鈕優先/唔彈鍵盤（2026-12-24 verbatim 投訴）**：戰鬥底部控制台（時間軸、部位 chips、反應大按鈕連槽成本、主動作、神通、自創招按鈕、假投降/引敵入陣/勸降/投降）全部點撳完成；自由輸入收埋「自創招式」入口，撳咗先 render+focus，送出收起 blur 返閱讀區；日常建議 chips 點撳即行唔填框唔 focus；自由招成功自動入 `customMoves`（上限 8）變按鈕重用，按鈕招唔重複記錄。
+- **平衡/節奏**：同境界由舊 6–10 回合改新節奏 4–8 回合（Monte Carlo 平均 8.2，realm5；systems realm3 平均 7.9），講明係刻意改節奏；凡人打築基 0.0%、神器全準備打金丹 10.8%（約一成半，band 8–22%）、永遠砍腳 53.7%/砍頭 52.8% 唔及軀幹 73.2%，防單一最優解。DAMAGE_SCALE 調至 4.1 配合新節奏。
+- **Tests（2026-12-24）**：新增 `tests/combat.ts` 29 項全過（詞典覆蓋 25/25、結算延遲 n=200 avg 0.47ms p95 0.60ms、連招61/破防57/底牌32/逆勢192/逆天44 事件、部位階梯/打折/遞減/修復、弱點發現、反應槽、AI 性格、Monte Carlo）；舊套件 engine-fuzz 110、systems、evolution（分歧 61–68%）、upgrade、deepseek 全過零失敗。舊存檔戰鬥欄位 ensureCombatStats 補齊唔改氣血回合，揚海三檔不變。
+- `交談都整個engine啦，你睇下我最新嘅回合`（2026-12-24 verbatim；最新回合診斷：舊交談只有同日好感閘+重複透露靜態身份文字，無話題/意圖/關係狀態，敘事仲會喺非交談回合亂插 NPC 對白）
+- 設計來源：`~/workspace/xiu-xian-rpg-combat/DIALOGUE-ENGINE.md`（parent handoff 設計檔，實作規格；遊戲事實仍由 deterministic engine 裁決）。
+- **交談 engine（2026-12-24）**：新增 `server/src/dialogue.ts` 純裁決層。意圖十種（說服/欺騙/威脅/討價/套話/求饒/示好/談判/寒暄/告辭）×話題池（tier/敏感度/底線/知識邊界），chips 結構化參數優先、自由發言 keyword 規則映射，LLM 唔分類唔裁決，只異步潤色敘事（fact guard 不變、exact 數唔入對白、非交談回合唔准新增 NPC 對白）。NPC 狀態：性格七維、好感/信任/恐懼/敬重/敵意、情緒四維、耐心槽、信任預算、topic lock、底線硬擋（讓步真成本先降底線）、知識邊界硬擋（唔知就套唔到）、秘密分級透露唔重複、旁聽者傳聞+名聲（誠實/欺詐/狠辣/慷慨）、承諾三日逾期失信、欠債磨信任、討價折扣入買賣價、殘頁議價。交談即時結算+模板回應，敘事異步補寫唔阻塞下一句；翻臉轉戰鬥，戰鬥勸降/求饒處置/投降寫返同一份關係狀態，戰後談判共享。手機交談控制台按鈕為主（話題/語氣/讓步/說法），自由發言收埋唔彈鍵盤，成功說法變慣用按鈕。揚海私聊廣東話獨立，唔入交談 engine、唔改世界；舊存檔 social 由好感推導補齊。Tests `tests/dialogue.ts` 21 項：底線擋策反（好感95信任95 score45<floor78）、知識邊界、欺騙識破20/20信任跌20、威脅反彈20/20轉戰鬥20/20、討價6輪耗盡、旁聽傳聞18/20、延遲 avg0.18ms p95 0.28ms；舊套件 fuzz110/systems/evolution/combat/upgrade/deepseek 全過。
+- `this ui wtf😭`（2026-12-24 verbatim；交談控制台按鈕牆遮劇情）
+- **控制台 UI 重做（2026-12-24）**：劇情閱讀區最大，交談/戰鬥控制台收做底部精簡 action bar。交談預設只出 3 個情境建議（按耐心/未聊話題/求助交易推薦）加更多說法/自由發言/告辭；進階兩步流程先意圖後話題，語氣/讓步收埋做可選修飾層，揀完即收；NPC 狀態一行（名字/身份/情緒/耐心條），信任預算/性格標籤/敏感字眼唔再攤俾玩家。戰鬥主動作一行（攻擊/蓄勢/防守/更多），部位與反應撳咗先展開一層，反應窗口開咗先彈推薦條；敵人狀態卡收精簡（一行狀態字串，刪多條 bar 同 chip 牆）。自由輸入入口入 bar，唔再額外佔一行；引擎裁決與數值完全不變，純呈現層。
+- `wtf 陸青崖啲反應，佢係on9嗎？`（2026-12-24 verbatim；NPC 反應比例感修復）
+- **根源（證據存檔回合）**：(1) 寒暄/示好分數被低信任+低隨和+低開放三重扣分，margin 跌穿 enrage 線，confess 只降 offend 唔降 enrage——示好變「狂妄小輩，受死」開戰；寒暄 reject 配冷笑反應語。(2) 對白模板只睇 archetype+outcome，唔睇意圖/話題，寒暄被拒拎咗勸降拒絕句「不必再說，我意已決」。(3) 異步敘事唔知模板講咗乜，自己再作第二句拒絕，雙重拒絕加情緒升級；prompt 仲餵 exact 好感同身份簡介，令 NPC 重複自我介紹。(4) 近況透露直接用 NPC agenda，洩露暗中任務；同一話題寒暄豁免重複檢查。(5) 戰鬥性格標籤「狂妄」同交談「自尊心重·忠誠固執」不一致。
+- **修復**：裁決比例化（寒暄永遠唔翻臉、示好封頂 reject 連續糾纏三次先冒犯、凡人威脅強者先威壓警告俾台階再犯先出手、底線拒絕只起戒心唔爆炸、probe/confess partial band 校準、按鈕意圖補 leverage 同自由輸入同一把尺、純問候行 greeting 唔裁決）；對白按意圖+話題+性格+身份+境界差生成，拒絕有理由有下台階、敏感話題有戒心；引擎定稿對白係唯一 NPC 聲音，敘事層只寫場景動作（validate 硬擋 dialogue block）、prompt 只俾定性關係性格情緒、情緒強度鎖跟事實；agenda 過濾暗中子句先可講近況、同一話題唔重複透露；具名 NPC 戰鬥標籤同交談一致。Regression：tests/dialogue.ts 第 13 節陸青崖情境（打招呼/寒暄/示好/套敏感情報/借靈石/策反/威脅兩段/唔重複身份同話題/對白無 exact 數），威脅 test 改驗警告後再犯；全套 tests（combat/dialogue/engine-fuzz/evolution/systems/upgrade/deepseek）零失敗。
+- `真正嘅問題係人物對話個性嗰方面有大問題。我覺得需要dre+clean review重新整過啦 I mean 成個project都要`（2026-12-24 verbatim；全 project DRE）
+- **全 project DRE（2026-12-24）**：Harvest 規格 `DRE-HARVEST.md`（oracle tests + 主人投訴清單蒸餾，bug 入 regression 唔入規格）。逐 core 裁決：人物個性/對白生成 destruct 重建；戰鬥/經濟/世界/fact guard/UI/存檔/揚海私聊/DeepSeek 接口 retain-as-oracle（已驗證 engine-first，盲重寫破壞 oracle）。新 `server/src/persona.ts`：個性=decision policy+faces+voice+values 衝突裁決+agenda；CharacterCard 由身份推導 lifeRole（使者/長老/商人/醫修/散修…）+具名專卡（陸青崖 pilot）；face 關係定位取代四儀表驅動措辭；意圖只係輸入信號，policy 定 speech act+agendaMove（推進/反價/轉移/收線）；archetype 模板池同 scalar 標籤生成路徑刪除，對白喺 voice 約束下組合生成，persona validator 把關（exact數/權力倒置/拒絕升級/代收幻覺違規跌骨架句）；LLM 敘事 prompt 改收 persona constraint block（values/face/voice）唔收標籤；agenda 推進入 facts。Differential：舊套件全過零退步（fuzz110/combat/dialogue/systems/evolution/upgrade/deepseek）+ 新 `tests/persona-dre.ts` 24 項（陸青崖五情境、face 差異、values/agenda、90 情境 rubric 掃描 exact/升級/洩露/validator 全零、舊 bug 句重放被擋、引擎投訴情境重放）。舊存檔零改動（無 schema 變更，social 數值記帳保留）。
+- `I mean 成個project都要`（2026-12-24 verbatim；全 project DRE 第二輪）
+- **全 project DRE（2026-12-24）**：harvest 規格擴充 `DRE-HARVEST.md`（oracle 八 suite 斷言數+關鍵數字：fuzz110/systems54/evolution42/combat30/dialogue33/persona24/upgrade67/deepseek11）。真拆：新 `server/src/kernel.ts` 統一全 core primitive（clamp 四份、hashStr 兩份、RNG/中文數字/round2 重複全刪，算法逐字保留）；`server/src/guard.ts` 自 engine monolith 拆出書面語+fact guard，validateBlockText 重構成 10 條具名規則管線；`client/src/controls.tsx` 自 App.tsx 拆出交談/戰鬥控制台（2682→2228+469 行）。保留數值 core 附數字證據（戰鬥 MC 0.0%/10.8%/8.2回合、交談底線硬擋、經濟守恆、世界分歧60–68%）。新 `tests/dre-differential.ts` 15 項：改前 golden（rng/hash/parseQty/engine 序列）逐字鎖死 + 投訴七項重放清零。存檔零改動、無 schema 變更。未拆：engine 裁決管線 6400+ 行（單一 state 原子入口，拆散破壞守恆/回朔，要 per-intent oracle 先搬）。
+- `而家最重要應該係npc，可能需要啲skills，同埋每個npc（包括過程中因為玩家決策新出現嘅全新npc）都需要有一個完整獨立記憶系統，我哋喺其他project implemented過嘅`（2026-12-24 verbatim；NPC 獨立記憶＋技能）
+- **NPC 獨立記憶與技能（2026-12-24）**：新增 `server/src/npc.ts`。每個 NPC instance 一份 `NpcMind`（存 `State.npcMinds`）：人物卡（values/conflictRule/drive/fear/desireNow/busyWith/obligation/routine/biases/speechHabits/ageBand/wit/eq/bottomLines）、journal 三層（witnessed 親歷/heard 聽聞失真/inferred 推測，各帶來源與可靠度）、關係帳（對玩家與對其他 NPC 分開）、秘密、承諾/欠債/記仇/記恩 commitments、情緒 mood、未完心事 unfinished、章節總結壓縮（低權重舊條目壓成總結，記仇逐字保留）、技能（combat/craft/trade/social/knowledge/survival，逐身份分化、必有來源、用進成長、學新技能無來源拒絕）。嚴格隔離：函數只讀寫傳入 mind；交談只入當事人 journal，旁聽者親歷、不在場者只聽失真傳聞入聽聞層。寫入紀律：`commitJournal` 唯一入口，未裁決意圖/LLM 講法/聽聞冒充親歷一律拒寫；世界帳本真相與 NPC 個人認知分開（被呃入推測層）。新 NPC 生成 `spawnNpc`：registry 同名/同 id 防雙胞胎，即時建完整 mind+關係網，同場者各自記新面孔、不在場者唔知；觸發點：玩家招募（護衛/嚮導/夥計/徒弟，要安家費與有人氣地點）、聘請店鋪夥計、NPC 身死接任者（只聽聞死因、記仇查案）；持久存在、去向喺人物頁顯示。技能影響裁決：識破話術剋欺騙、議價剋討價、醫術影響療傷量、戰鬥技能有界攻勢加成、夥計議價影響店鋪銷量；記仇/記恩/失信影響交談修正與招呼語氣。對白用 human_npc_dialogue（`~/workspace/custom-skills/human_npc_dialogue/SKILL.md`）：humanBeat 定當下想要/忙緊咩/隱藏 beat，忙碌推遲、記仇冷臉、記恩熱絡、反迎合校驗；敘事 prompt 加 mindConstraint（定性，唔俾秘密/journal 原文/exact 數）。舊存檔 ensureNpcMinds 補齊並將全域 npcMemory 逐人遷移入 journal，唔重置劇情。人物頁展示本事（定性等級）/正忙於/對你的記憶（定性）。Tests `tests/npc-memory.ts` 22 項（隔離、未裁決唔入、傳聞失真 3→18、招募生成、防雙胞胎、承諾逾期、技能來源/成長、章節壓縮、舊存檔遷移）；舊十套 suite 全過零失敗。
+- `整成一個2d俯視角度嘅，類似rpg嘅game遊戲，個世界係動態生成擴充，npc就係可以真係親身行過去接觸互動等等，同時保留極高自由度（尤其戰鬥仍然允許自定行動）`（2026-12-24 verbatim；2D 俯視 MVP）
+- 設計來源：`~/workspace/xiu-xian-rpg-combat/2D-WORLD.md`（parent handoff 設計檔）。
+- **2D 世界（2026-12-24）**：`server/src/world2d.ts` 純函數空間層（client/server 共用）：16×16 chunk seed 確定性生成（行到邊生成到邊、返轉頭一致）、壓力場（danger/qi/population/sect，聚落附近壓低危險、遺跡遠離聚落先出）、POI 錨點+道路+建築佈局、A* 尋路、NPC 日程位置（時辰活動點、夜晚歇息）。存檔只存 delta（`State.map2d`：玩家位置/visited chunk/overlay 改動 tile），舊存檔自動補唔改數值；文字 travel 同地圖位置雙向同步，行入 POI 半徑更新 locationId 同行者跟隨，野外壓力高觸發遭遇走正常戰鬥裁決。`mapMove`/`mapBuild` actions 驗證先入帳（戰鬥/交談/抉擇中拒絕移動；種植/開舖/交易所資源守恆照走 adjudicate，overlay 只寫視覺 delta；建造/擺攤扣靈石）。
+- **呈現層**：`client/src/MapView.tsx` Canvas2D chunk 烘焙（offscreen LRU 12）+ sprite pool（L0 上限 30）+ DPR≤2；點撳行路/搖桿/WASD、行近 NPC 互動卡（交談/交易/切磋/打探）、NPC 日程行走+閒逛+seekPlayer 主動行近+戰鬥圍觀、建築/開舖/交易所/種植/建造快捷、戰鬥敵人部位熱區+氣血破防反應槽畫地圖、夜色燈火、小地圖、fps/bake/L0 perf chip。交談/戰鬥面板喺地圖下方唔全屏，自由輸入收埋唔彈鍵盤，文字模式保留 fallback（模式切換持久化）。統一 palette 青灰/朱紅/墨黑/玉綠/金，程序繪製 tile/角色唔混 AI 素材。
+- **PixiJS 擋咗**：pixi.js 7.4.3 安裝俾安全執行風險檢查擋（8.x 同 eventemitter3 版本衝突），唔掂嗰包 code，改原生 Canvas2D+烘焙；package.json 已移除 pixi 依賴。未做：真 spritesheet 美術、建築內部、跨 chunk NPC L2 路徑補算、pinch 縮放、多人。
+- **Tests**：新增 `tests/world2d.ts` 13 項（chunk 確定性/壓力場/碰撞/尋路/日程/同步/overlay/舊存檔），`tests/run-all.ts` 一鍵全套 11 suites 全過；dre-differential UI 拆模組檢查更新計 MapView。
+- **可搬運 project（2026-12-24）**：主人 repo https://github.com/KinsonLai/llm-powered-openworld-rpg（public，主人開，GitHub App 開唔到新 repo），PC 放 Documents/llm-powered-openworld-rpg。`README.md`（LLM-Powered Openworld RPG、本地 run/build/test、engine-first 架構、Muse Space 依賴說明）、`.gitignore`（secrets/.env/app.db 存檔/build 產物）、`.env.example`（DEEPSEEK_API_KEY，server 支援 env 優先，唔 hardcode）、package.json scripts（test/typecheck/build）。匯出去 `~/workspace/exports/llm-powered-openworld-rpg/`（source only，唔入 key/存檔/node_modules/build），三花負責 push 同搬 PC。

@@ -1,0 +1,32 @@
+# Secrets — 永遠唔入 repo
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*
+
+# 存檔私人數據
+app.db
+app.db-shm
+app.db-wal
+blobs/
+*.sqlite
+*.sqlite3
+
+# Build / runtime
+node_modules/
+.space-build/
+.space-build-cloudflare/
+.space-build-cvm/
+client/dist/
+server/dist/
+audits/
+.harness/
+.xmds-icon
+
+# OS / editor
+.DS_Store
+*.log
+
+*.tsbuildinfo*

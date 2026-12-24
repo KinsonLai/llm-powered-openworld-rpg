@@ -1,0 +1,93 @@
+@import url('https://fonts.googleapis.com/css2?family=Noto+Serif+TC:wght@400;600;900&display=swap');
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #ece5d3;
+  --surface: #f7f2e4;
+  --surface2: #e2d9c2;
+  --text: #22303a;
+  --dim: #6d7263;
+  --border: #cfc4a6;
+  --accent: #2e7d68;
+  --on-accent: #f4fbf7;
+  --gold: #a97e2f;
+  --seal: #b23a2e;
+  --radius: 14px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d141b;
+    --surface: #16212b;
+    --surface2: #1d2b38;
+    --text: #e8e2d4;
+    --dim: #93a3ad;
+    --border: #2a3b49;
+    --accent: #3fa08a;
+    --on-accent: #06110d;
+    --gold: #c9a45c;
+    --seal: #d9604f;
+  }
+}
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.25rem;
+  }
+  html, body {
+    /* 同底 nav 同色：host 底 bar 預留位同 nav 連成一體，唔好有斷層空白 */
+    background: var(--surface);
+  }
+  body {
+    font-family: system-ui, -apple-system, "PingFang HK", "Microsoft JhengHei", sans-serif;
+  }
+}
+
+.font-scroll {
+  font-family: "Noto Serif TC", "Songti TC", "PMingLiU", serif;
+}
+
+@keyframes breathe {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+.breathe { animation: breathe 1.6s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .breathe { animation: none; }
+}
+
+@keyframes window-countdown {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+.window-countdown {
+  transform-origin: left;
+  animation: window-countdown 3s linear forwards;
+}
+@media (prefers-reduced-motion: reduce) {
+  .window-countdown { animation: none; }
+}

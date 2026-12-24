@@ -1,0 +1,8 @@
+{
+  "description": "A cultivation RPG text adventure game with a deterministic RPG engine, self-growing world, and LLM narration.",
+  "entry": "client/dist/index.html",
+  "name": "修仙 RPG",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "xiu-xian-rpg"
+}
