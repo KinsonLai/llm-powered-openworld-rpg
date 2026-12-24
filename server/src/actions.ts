@@ -2,7 +2,7 @@ import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk"
 import { and, asc, desc, eq, gt, isNull } from "drizzle-orm";
 import * as schema from "./schema";
 import {
-  adjudicate, adjudicateProposal, advanceTimeAction, applyMapMove, applyMapOverlay, clampEffectVector, companionName, director, ensureWorld, locOf,
+  adjudicate, adjudicateProposal, advanceTimeAction, applyMapMove, applyMapOverlay, enterInterior, exitInterior, clampEffectVector, companionName, director, ensureWorld, locOf,
   maxHpOf, maxLingliOf, maxQiState, newGameFromPackage, normalizeState, parseCombatAction, parseIntent, publicState,
   realmName, relationTier, scrubYanghaiText, runSystemCommand, setYanghaiMode, socialOf, toWritten, validateNarrationBlocks, visibleNpcs,
   yanghaiInWorld, yanghaiModeOf,
@@ -172,6 +172,18 @@ const stateSchema = z.object({
     areaName: z.string(), biome: z.string(),
     danger: z.number(), qi: z.number(), population: z.number(),
     building: z.string(),
+    buildingRef: z.object({
+      poiId: z.string(), bx: z.number(), by: z.number(), label: z.string(),
+      doorX: z.number(), doorY: z.number(), w: z.number(), h: z.number(),
+    }).nullable(),
+    interior: z.object({
+      poiId: z.string(), bx: z.number(), by: z.number(), label: z.string(),
+      kind: z.enum(["hall", "shop", "lecture", "hut"]),
+      ix: z.number(), iy: z.number(),
+      interact: z.object({
+        x: z.number(), y: z.number(), label: z.string(), actionText: z.string(),
+      }),
+    }).nullable(),
     overlay: z.record(z.string(), z.string()),
     visitedChunks: z.number(),
     discoveredPois: z.array(z.string()),
@@ -1124,6 +1136,28 @@ export const Actions = {
         return commitTurn(ctx, row, before, state, `在${result.areaName}行走`, adjudicated);
       }
       return saveStateOnly(ctx, row, state, result.message ? [result.message] : []);
+    },
+  }),
+
+  mapInterior: defineAction({
+    description: "進出建築內部：入屋用 (poiId,bx,by) 唯一 key 驗證門口位置（同名民居不混），室內獨立座標；出門回到入門前精準大世界座標。戰鬥/交談/抉擇中拒絕。",
+    request: z.object({
+      op: z.enum(["enter", "exit"]),
+      poiId: z.string().max(40).optional(),
+      bx: z.number().int().min(-2000).max(2000).optional(),
+      by: z.number().int().min(-2000).max(2000).optional(),
+    }),
+    response: deltaSchema,
+    async handler(ctx, args) {
+      const { row, state } = await requireCurrent(ctx);
+      const before = JSON.parse(JSON.stringify(state)) as State;
+      const result = args.op === "enter"
+        ? (args.poiId !== undefined && args.bx !== undefined && args.by !== undefined
+          ? enterInterior(state, args.poiId, args.bx, args.by)
+          : { ok: false, message: "缺少建築位置。" })
+        : exitInterior(state);
+      if (!result.ok) return saveStateOnly(ctx, row, before, [result.message]);
+      return saveStateOnly(ctx, row, state, [result.message]);
     },
   }),
 

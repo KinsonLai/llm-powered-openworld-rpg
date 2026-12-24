@@ -132,7 +132,7 @@ export function DialogueControls({ s, busy, onDialogue, onFreeInput }: {
   return (
     <div className="mb-1.5" aria-label={`與${d.npcName}交談`}>
       {/* NPC 狀態一行：名字、身份、情緒、耐心條；內部數值唔攤出嚟 */}
-      <div className="flex items-center gap-2 px-0.5 pb-2">
+      <div className="flex items-center gap-2 px-0.5 pb-1">
         <strong className="font-scroll text-[15px]">{d.npcName}</strong>
         <span className="truncate text-xs text-[var(--dim)]">{d.role}</span>
         {d.discount > 0 && <span className="shrink-0 text-xs text-[var(--gold)]">交易折扣 {d.discount}%</span>}
@@ -151,24 +151,24 @@ export function DialogueControls({ s, busy, onDialogue, onFreeInput }: {
           <div className="grid gap-1.5" role="group" aria-label="建議說法">
             {shownRecs.map((r, i) => (
               <button key={r.label} type="button" disabled={busy} onClick={r.run}
-                className={`flex h-11 items-center rounded-xl border px-3.5 text-left text-[15px] font-medium disabled:opacity-50 ${i === 0
+                className={`flex h-9 items-center rounded-xl border px-3.5 text-left text-[15px] font-medium disabled:opacity-50 ${i === 0
                   ? "border-[var(--accent)] bg-[var(--bg)]"
                   : "border-[var(--border)] bg-[var(--bg)]"}`}>
                 {r.label}
               </button>
             ))}
           </div>
-          <div className="mt-1 flex items-center" role="group" aria-label="其他交談方式">
+          <div className="mt-0.5 flex items-center" role="group" aria-label="其他交談方式">
             <button type="button" disabled={busy} onClick={() => setLayer("intent")}
-              className="h-9 rounded-full px-3 text-sm font-medium text-[var(--dim)] disabled:opacity-50">
+              className="h-8 rounded-full px-3 text-sm font-medium text-[var(--dim)] disabled:opacity-50">
               更多說法
             </button>
             <button type="button" disabled={busy} onClick={onFreeInput}
-              className="h-9 rounded-full px-3 text-sm font-medium text-[var(--dim)] disabled:opacity-50">
+              className="h-8 rounded-full px-3 text-sm font-medium text-[var(--dim)] disabled:opacity-50">
               自由發言
             </button>
             <button type="button" disabled={busy} onClick={() => send("leave")}
-              className="ml-auto h-9 rounded-full px-3 text-sm font-medium text-[var(--dim)] disabled:opacity-50">
+              className="ml-auto h-8 rounded-full px-3 text-sm font-medium text-[var(--dim)] disabled:opacity-50">
               告辭
             </button>
           </div>

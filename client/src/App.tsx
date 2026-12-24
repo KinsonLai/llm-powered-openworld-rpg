@@ -62,8 +62,8 @@ function relativeTime(ts: number): string {
 function BlockView({ block }: { block: Block }) {
   if (block.kind === "combat_template") {
     return (
-      <div className="rounded-xl border border-[var(--seal)] bg-[var(--surface)] px-3.5 py-3">
-        <p className="font-scroll text-[17px] font-bold leading-8 text-[var(--seal)]">{block.text}</p>
+      <div className="rounded-xl border border-[var(--seal)] bg-[var(--surface)] px-3.5 py-2.5">
+        <p className="font-scroll text-[17px] font-bold leading-7 text-[var(--seal)]">{block.text}</p>
       </div>
     );
   }
@@ -73,9 +73,9 @@ function BlockView({ block }: { block: Block }) {
   if (block.kind === "dialogue_template") {
     return (
       <div className="max-w-[88%]">
-        <p className="mb-1 text-[13px] font-semibold text-[var(--accent)]">{block.actorName ?? "人物"}</p>
-        <div className="rounded-2xl rounded-bl-sm border border-[var(--accent)] bg-[var(--surface)] px-3.5 py-2.5">
-          <p className="font-scroll text-[16px] leading-7">「{block.text}」</p>
+        <p className="mb-0.5 text-[13px] font-semibold leading-5 text-[var(--accent)]">{block.actorName ?? "人物"}</p>
+        <div className="rounded-2xl rounded-bl-sm border border-[var(--accent)] bg-[var(--surface)] px-3.5 py-2">
+          <p className="font-scroll text-[16px] leading-6">「{block.text}」</p>
         </div>
       </div>
     );
@@ -155,9 +155,9 @@ function BlockView({ block }: { block: Block }) {
 
 function StatusStrip({ s, saveName, onSaves }: { s: GameState; saveName: string; onSaves: () => void }) {
   return (
-    <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-3 pb-2 pt-safe">
+    <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-3 pb-1.5 pt-safe">
       <div className="mx-auto w-full max-w-3xl">
-        <div className="flex items-baseline justify-between gap-2 pt-2">
+        <div className="flex items-baseline justify-between gap-2 pt-1.5">
           <div className="flex min-w-0 items-baseline gap-2">
             <span className="font-scroll text-lg font-black">{s.playerName}</span>
             <span className="shrink-0 rounded bg-[var(--seal)] px-1.5 py-0.5 text-xs font-bold text-white">{s.realm}</span>
@@ -1014,6 +1014,12 @@ export function App() {
     },
     onError: fail("移動未送出，請再試一次。"),
   });
+  const mapInterior = useMutation({
+    mutationFn: (args: { op: "enter" | "exit"; poiId?: string; bx?: number; by?: number }) =>
+      api.mapInterior(args),
+    onSuccess: (d) => { mergeDelta(d); if (d.facts[0]) setNotice(d.facts[0]); },
+    onError: fail("進出建築未送出，請再試一次。"),
+  });
   const mapBuild = useMutation({
     mutationFn: (args: { kind: "plant" | "build" | "stall" | "shop" | "exchange"; x: number; y: number }) =>
       api.mapBuild(args),
@@ -1334,7 +1340,7 @@ export function App() {
       <main className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col">
         {tab === "story" && (
           <>
-            <div className="flex shrink-0 items-center gap-1.5 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
+            <div className="flex shrink-0 items-center gap-1.5 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1">
               <button type="button" onClick={() => setThreadsOpen((v) => !v)} aria-expanded={threadsOpen}
                 className="flex items-center gap-1 rounded-full border border-[var(--border)] px-3 py-1.5 text-sm">
                 <ScrollText size={14} />線索
@@ -1427,6 +1433,7 @@ export function App() {
                   })}
                   onMapMove={(x, y) => mapMove.mutate({ x, y })}
                   onMapBuild={(kind, x, y) => mapBuild.mutate({ kind, x, y })}
+                  onMapInterior={(args) => mapInterior.mutate(args)}
                   onOpenSystems={() => setTab("systems")}
                 />
                 {s.pending && (
@@ -1448,16 +1455,23 @@ export function App() {
                     </div>
                   </section>
                 )}
-                {lastTurn?.blocks && lastTurn.blocks.length > 0 && (
-                  <div aria-label="最新劇情" className="max-h-[54px] shrink-0 space-y-2 overflow-y-auto border-t border-[var(--border)] bg-[var(--bg)] px-3.5 py-2.5">
-                    {lastTurn.blocks
-                      .filter((b) => (s.dialogue || s.combat)
-                        ? b.kind === "dialogue_template" || b.kind === "combat_template"
-                        : b.kind !== "meta" && b.kind !== "narration_pending")
-                      .slice(-1)
-                      .map((block, i) => <BlockView key={i} block={block} />)}
-                  </div>
-                )}
+                {lastTurn?.blocks && lastTurn.blocks.length > 0 && (() => {
+                  // 交談/戰鬥優先顯示模板泡泡；冇模板（降級/純敘事）跌返最後一塊，
+                  // 唔好空白。高度俾足「姓名＋兩行對白」，再長就喺泡泡內捲動。
+                  const templates = lastTurn.blocks.filter((b) =>
+                    b.kind === "dialogue_template" || b.kind === "combat_template");
+                  const fallback = lastTurn.blocks.filter((b) =>
+                    b.kind !== "meta" && b.kind !== "narration_pending");
+                  const shown = (s.dialogue || s.combat) && templates.length > 0
+                    ? templates.slice(-1) : fallback.slice(-1);
+                  if (shown.length === 0) return null;
+                  return (
+                    <div aria-label="最新劇情"
+                      className="max-h-[124px] shrink-0 space-y-2 overflow-y-auto border-t border-[var(--border)] bg-[var(--bg)] px-3.5 py-1.5">
+                      {shown.map((block, i) => <BlockView key={i} block={block} />)}
+                    </div>
+                  );
+                })()}
               </>
             )}
             {playMode === "text" && (
@@ -1609,7 +1623,7 @@ export function App() {
             </div>
 
             )}
-            <div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] px-3 py-2">
+            <div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
               {showHint && (
                 <div className="mb-2 flex items-start gap-2 rounded-xl bg-[var(--surface2)] px-3.5 py-2.5 text-sm leading-6">
                   <Lightbulb size={16} className="mt-0.5 shrink-0 text-[var(--gold)]" />

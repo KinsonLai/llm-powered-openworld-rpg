@@ -49,9 +49,10 @@ export {
 } from "./npc";
 import { clamp, parseQty, stateRand } from "./kernel";
 import {
-  biomeAt, buildingLabelAt, chunkKeyOf, ensureMapState, findPath, hash2,
-  nearestPoi, npcSpotAt, pressureAt, tileAt, tileKey,
-  type Map2dState,
+  INTERIOR_DOOR, INTERIOR_SPAWN, biomeAt, buildingByKey, buildingLabelAt,
+  buildingRefAt, chunkKeyOf, ensureMapState, findPath, hash2, interiorInteract,
+  interiorKindFor, interiorTileAt, nearestPoi, npcSpotAt, pressureAt, tileAt,
+  tileKey, type Map2dState,
 } from "./world2d";
 export type { Map2dState } from "./world2d";
 import { toWritten } from "./guard";
@@ -675,6 +676,8 @@ export function relocatePlayer(s: State, destId: string, facts?: string[]): void
   const prev = s.locationId;
   const companion = companionNpc(s);
   s.locationId = destId;
+  // 室內被劇情/travel 搬走：自動出屋，唔卡死喺 interior
+  if (destId !== prev && s.map2d?.interior) s.map2d.interior = null;
   if (!companion || destId === prev) return;
   const destName = s.locations.find((l) => l.id === destId)?.name ?? destId;
   if (companion.locationId === prev) {
@@ -6749,6 +6752,34 @@ export function applyMapMove(s: State, tx: number, ty: number): MapMoveResult {
   if (s.combat) return { ok: false, message: "戰鬥中不能離開，先解決眼前敵人。", encounter: false, areaName: area(), steps: 0 };
   if (s.dialogue) return { ok: false, message: "交談中，先告辭再走。", encounter: false, areaName: area(), steps: 0 };
   if (s.pending) return { ok: false, message: "先作出抉擇，再繼續趕路。", encounter: false, areaName: area(), steps: 0 };
+  // 室內移動：座標係室內格，同大世界分開；行到門口格即出門返精準 return 座標
+  if (m.interior) {
+    const it = m.interior;
+    if (!interiorTileAt(it.kind, tx, ty).walkable) {
+      return { ok: false, message: "室內那邊走不過去。", encounter: false, areaName: it.label, steps: 0 };
+    }
+    // 室內 BFS 驗證可達（家具/牆阻隔），唔准穿牆瞬移
+    const seen = new Set<string>([`${it.ix},${it.iy}`]);
+    const queue = [{ x: it.ix, y: it.iy, d: 0 }];
+    let dist = -1;
+    while (queue.length > 0) {
+      const cur = queue.shift() as { x: number; y: number; d: number };
+      if (cur.x === tx && cur.y === ty) { dist = cur.d; break; }
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+        const nx = cur.x + dx, ny = cur.y + dy, k = `${nx},${ny}`;
+        if (seen.has(k) || !interiorTileAt(it.kind, nx, ny).walkable) continue;
+        seen.add(k); queue.push({ x: nx, y: ny, d: cur.d + 1 });
+      }
+    }
+    if (dist < 0) return { ok: false, message: "室內找不到路過去。", encounter: false, areaName: it.label, steps: 0 };
+    if (tx === INTERIOR_DOOR.x && ty === INTERIOR_DOOR.y) {
+      m.player = { x: it.returnX, y: it.returnY };
+      m.interior = null;
+      return { ok: true, message: `走出${it.label}。`, encounter: false, areaName: area(), steps: dist };
+    }
+    it.ix = tx; it.iy = ty;
+    return { ok: true, message: "", encounter: false, areaName: it.label, steps: dist };
+  }
   const path = findPath(s.seed, m.overlay, m.player, { x: tx, y: ty }, 72);
   if (!path) return { ok: false, message: "那邊走不過去（地形阻隔或太遠）。", encounter: false, areaName: area(), steps: 0 };
   if (path.length === 0) return { ok: true, message: "", encounter: false, areaName: area(), steps: 0 };
@@ -6795,10 +6826,46 @@ export function applyMapMove(s: State, tx: number, ty: number): MapMoveResult {
   return { ok: true, message, encounter, areaName: area(), steps: path.length };
 }
 
+// 入建築：用 (poiId,bx,by) 唯一 key 驗證，玩家要企喺該建築門口/相鄰格，
+// 同名民居各自獨立；return 座標記低入門前精準位置。
+export function enterInterior(
+  s: State, poiId: string, bx: number, by: number,
+): { ok: boolean; message: string } {
+  const m = ensureMapState(s);
+  if (m.interior) return { ok: false, message: "已經在室內，先走出門口。" };
+  if (s.combat) return { ok: false, message: "戰鬥中不能躲進屋裡。" };
+  if (s.dialogue) return { ok: false, message: "交談中，先告辭再進屋。" };
+  if (s.pending) return { ok: false, message: "先作出抉擇。" };
+  const ref = buildingByKey(s.seed, poiId, bx, by);
+  if (!ref) return { ok: false, message: "找不到這間建築。" };
+  const near = buildingRefAt(s.seed, m.player.x, m.player.y);
+  if (!near || near.poiId !== poiId || near.bx !== bx || near.by !== by) {
+    return { ok: false, message: `走近${ref.label}門口再進去。` };
+  }
+  m.interior = {
+    poiId, bx, by, label: ref.label, kind: interiorKindFor(ref.label),
+    returnX: m.player.x, returnY: m.player.y,
+    ix: INTERIOR_SPAWN.x, iy: INTERIOR_SPAWN.y,
+  };
+  return { ok: true, message: `走進${ref.label}。` };
+}
+export function exitInterior(s: State): { ok: boolean; message: string } {
+  const m = ensureMapState(s);
+  if (!m.interior) return { ok: false, message: "不在室內。" };
+  if (s.combat) return { ok: false, message: "戰鬥中不能走開。" };
+  if (s.dialogue) return { ok: false, message: "交談中，先告辭。" };
+  if (s.pending) return { ok: false, message: "先作出抉擇。" };
+  const it = m.interior;
+  m.player = { x: it.returnX, y: it.returnY };
+  m.interior = null;
+  return { ok: true, message: `走出${it.label}。` };
+}
+
 // 地圖建造/種植 delta：資源裁決照走 adjudicate（種子/靈石守恆），
 // 呢度只喺成功後將視覺 delta 寫入 overlay，唔自己產出任何物品。
 export function applyMapOverlay(s: State, kind: string, x: number, y: number): string {
   const m = ensureMapState(s);
+  if (m.interior) return "室內不能種植建造，走出門口再說。";
   if (Math.abs(x - m.player.x) + Math.abs(y - m.player.y) > 2) return "太遠了，走近一點再動手。";
   const tile = tileAt(s.seed, x, y, m.overlay);
   if (kind === "plant") {
@@ -6836,17 +6903,32 @@ export function mapView(s: State) {
     danger: Math.round(pressure.danger * 100) / 100,
     qi: Math.round(pressure.qi * 100) / 100,
     population: Math.round(pressure.population * 100) / 100,
-    building: buildingLabelAt(s.seed, m.player.x, m.player.y) ?? "",
+    building: m.interior ? m.interior.label
+      : buildingLabelAt(s.seed, m.player.x, m.player.y) ?? "",
+    buildingRef: m.interior ? null : buildingRefAt(s.seed, m.player.x, m.player.y),
+    interior: m.interior ? {
+      poiId: m.interior.poiId, bx: m.interior.bx, by: m.interior.by,
+      label: m.interior.label, kind: m.interior.kind,
+      ix: m.interior.ix, iy: m.interior.iy,
+      interact: interiorInteract(m.interior.kind),
+    } : null,
     overlay: m.overlay,
     visitedChunks: m.visitedChunks.length,
     discoveredPois: m.discoveredPois,
-    npcs: visibleNpcs(s).map((n) => {
+    npcs: visibleNpcs(s).map((n, npcIdx) => {
       const social = socialOf(s, n);
       const mind = mindOf(s, n);
       const isCompanion = companion?.id === n.id && n.locationId === s.locationId;
-      const spot = isCompanion
-        ? { x: m.player.x + 1, y: m.player.y + 1, activity: "跟在你身邊", busy: false }
-        : npcSpotAt(s.seed, n.id, n.locationId, s.hourIdx, s.day);
+      // 室內：在場 NPC 入室企定點位（同行者跟身邊），唔在場嘅唔入室
+      const indoorSlots = [[3, 2], [9, 2], [3, 6], [9, 6], [6, 2]] as const;
+      const slot = indoorSlots[npcIdx % indoorSlots.length] as readonly [number, number];
+      const spot = m.interior && n.locationId === s.locationId
+        ? isCompanion
+          ? { x: m.interior.ix + 1, y: m.interior.iy, activity: "跟在你身邊", busy: false }
+          : { x: slot[0], y: slot[1], activity: "在屋內", busy: false }
+        : isCompanion
+          ? { x: m.player.x + 1, y: m.player.y + 1, activity: "跟在你身邊", busy: false }
+          : npcSpotAt(s.seed, n.id, n.locationId, s.hourIdx, s.day);
       const due = mind.commitments.some((c) => c.status === "open" && (c.dueDay ?? 9999) <= s.day);
       const seek = n.locationId === s.locationId && !isCompanion
         && (social.hostility >= 50 || due);

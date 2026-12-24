@@ -189,6 +189,108 @@ export function buildingLabelAt(seed: number, x: number, y: number): string | nu
   return null;
 }
 
+// 建築唯一身份：label 唔唯一（兩間「民居」），一律用 (poiId,bx,by) 做 key，
+// 入 A 出 B 唔會發生。bx,by 係 footprint 左上角 tile 座標。
+export interface BuildingRef {
+  poiId: string; bx: number; by: number; label: string;
+  doorX: number; doorY: number; w: number; h: number;
+}
+export function buildingRefAt(seed: number, x: number, y: number): BuildingRef | null {
+  for (const [dx, dy] of [[0, 0], [0, -1], [0, 1], [-1, 0], [1, 0]] as const) {
+    const hit = buildingAt(seed, x + dx, y + dy);
+    if (hit) {
+      const b = hit.b;
+      return {
+        poiId: b.poiId, bx: b.x, by: b.y, label: b.label,
+        doorX: b.x + Math.floor(b.w / 2), doorY: b.y + b.h - 1, w: b.w, h: b.h,
+      };
+    }
+  }
+  return null;
+}
+export function buildingByKey(seed: number, poiId: string, bx: number, by: number): BuildingRef | null {
+  const poi = poiOf(poiId);
+  if (!poi) return null;
+  const b = buildingsOf(seed, poi).find((x) => x.x === bx && x.y === by);
+  if (!b) return null;
+  return {
+    poiId: b.poiId, bx: b.x, by: b.y, label: b.label,
+    doorX: b.x + Math.floor(b.w / 2), doorY: b.y + b.h - 1, w: b.w, h: b.h,
+  };
+}
+
+// ── 建築內部（最小單層 MVP）：獨立室內座標系，唔污染大世界 (x,y) ──
+// 3-4 種共用房型，固定 12×10，門口喺底邊中間，行返門口出返精準 return 座標。
+export type InteriorKind = "hall" | "shop" | "lecture" | "hut";
+export const INTERIOR_W = 12;
+export const INTERIOR_H = 10;
+export const INTERIOR_DOOR = { x: 6, y: INTERIOR_H - 1 };
+export const INTERIOR_SPAWN = { x: 6, y: INTERIOR_H - 2 };
+export function interiorKindFor(label: string): InteriorKind {
+  if (/講堂|藏書|藏經|族學|弟子|書/.test(label)) return "lecture";
+  if (/舖|鋪|攤|館|行|客棧|茶|藥廬|棚|膳堂/.test(label)) return "shop";
+  if (/宅|屋|堂|廟|營|祠|倉|庫|關|門|台|場|洞/.test(label)) return "hall";
+  return "hut";
+}
+export interface InteriorInteract { x: number; y: number; label: string; actionText: string }
+export function interiorInteract(kind: InteriorKind): InteriorInteract {
+  switch (kind) {
+    case "shop": return { x: 6, y: 4, label: "櫃檯前打探", actionText: "打探消息" };
+    case "lecture": return { x: 6, y: 3, label: "書架前讀書", actionText: "讀書" };
+    case "hall": return { x: 6, y: 4, label: "堂前查看", actionText: "探索周圍" };
+    case "hut": return { x: 3, y: 3, label: "床邊休息", actionText: "休息" };
+  }
+}
+// 家具（唔可穿）：每房型佈局唔同，互動點喺家具前嘅可企格。
+const INTERIOR_FURNITURE: Record<InteriorKind, [number, number, TileKind, string][]> = {
+  hall: [
+    [5, 1, "sign", "altar"], [6, 1, "sign", "altar"],
+    [3, 4, "stall", "table"], [8, 4, "stall", "table"],
+    [2, 2, "herb", "plant"], [9, 2, "herb", "plant"],
+    [2, 7, "field", "mat"], [9, 7, "field", "mat"],
+  ],
+  shop: [
+    [3, 3, "stall", "counter"], [4, 3, "stall", "counter"], [5, 3, "stall", "counter"],
+    [6, 3, "stall", "counter"], [7, 3, "stall", "counter"], [8, 3, "stall", "counter"],
+    [2, 1, "sign", "shelf"], [3, 1, "sign", "shelf"], [8, 1, "sign", "shelf"], [9, 1, "sign", "shelf"],
+    [2, 7, "stall", "crate"], [9, 7, "stall", "crate"],
+  ],
+  lecture: [
+    [2, 1, "sign", "shelf"], [3, 1, "sign", "shelf"], [4, 1, "sign", "shelf"],
+    [7, 1, "sign", "shelf"], [8, 1, "sign", "shelf"], [9, 1, "sign", "shelf"],
+    [3, 5, "stall", "desk"], [5, 5, "stall", "desk"], [7, 5, "stall", "desk"],
+    [3, 7, "field", "mat"], [5, 7, "field", "mat"], [7, 7, "field", "mat"],
+  ],
+  hut: [
+    [2, 2, "field", "bed"], [3, 2, "field", "bed"],
+    [8, 2, "stall", "table"], [9, 6, "sign", "shelf"],
+    [2, 7, "herb", "plant"], [8, 7, "stall", "crate"],
+  ],
+};
+export function interiorTileAt(kind: InteriorKind, x: number, y: number): Tile {
+  const variant = Math.abs((x * 7 + y * 13) % 4);
+  if (x === INTERIOR_DOOR.x && y === INTERIOR_DOOR.y) {
+    return { kind: "door", walkable: true, feature: "exit", variant };
+  }
+  if (x <= 0 || y <= 0 || x >= INTERIOR_W - 1 || y >= INTERIOR_H - 1) {
+    return { kind: "building", walkable: false, feature: "wall", variant };
+  }
+  for (const [fx, fy, fk, feature] of INTERIOR_FURNITURE[kind]) {
+    if (fx === x && fy === y) return { kind: fk, walkable: false, feature, variant };
+  }
+  const it = interiorInteract(kind);
+  if (it.x === x && it.y === y) {
+    return { kind: "plaza", walkable: true, feature: "interact", variant };
+  }
+  return { kind: kind === "hut" ? "stone" : "plaza", walkable: true, feature: "floor", variant };
+}
+export interface InteriorState {
+  poiId: string; bx: number; by: number; label: string;
+  kind: InteriorKind;
+  returnX: number; returnY: number; // 出門精準回到入門前大世界座標
+  ix: number; iy: number; // 室內座標（同大世界分開）
+}
+
 // ── Tile 生成（純函數）──
 export type Overlay = Record<string, string>; // "x,y" -> planted|built|cleared|harvested|stall
 export const tileKey = (x: number, y: number) => `${x},${y}`;
@@ -360,6 +462,7 @@ export interface Map2dState {
   stepBank: number; // 累計步數，夠數先推進時辰
   encounterCooldownTurn: number;
   discoveredPois: string[];
+  interior?: InteriorState | null; // 舊存檔冇呢欄，ensureMapState 補 null
 }
 export function freshMapState(locationId: string): Map2dState {
   const poi = poiOf(locationId) ?? (POIS[0] as Poi);
@@ -371,6 +474,7 @@ export function freshMapState(locationId: string): Map2dState {
     stepBank: 0,
     encounterCooldownTurn: 0,
     discoveredPois: [poi.id],
+    interior: null,
   };
 }
 export function ensureMapState(
@@ -386,8 +490,17 @@ export function ensureMapState(
   if (!Array.isArray(m.discoveredPois)) m.discoveredPois = [];
   if (typeof m.stepBank !== "number") m.stepBank = 0;
   if (typeof m.encounterCooldownTurn !== "number") m.encounterCooldownTurn = 0;
+  if (m.interior === undefined) m.interior = null;
+  if (m.interior !== null && (typeof m.interior !== "object"
+    || typeof m.interior.bx !== "number" || typeof m.interior.by !== "number"
+    || typeof m.interior.returnX !== "number" || typeof m.interior.returnY !== "number"
+    || typeof m.interior.ix !== "number" || typeof m.interior.iy !== "number")) {
+    m.interior = null;
+  }
   // 文字模式 travel 改咗 locationId 而地圖未跟：瞬移到該 POI（唔改其他狀態）
   if (m.lastLocationId !== holder.locationId) {
+    // 室內經文字 travel 去另一地點：自動出屋，唔卡死喺 interior
+    m.interior = null;
     const poi = poiOf(holder.locationId);
     if (poi) {
       m.player = { x: poi.x, y: poi.y + 2 };

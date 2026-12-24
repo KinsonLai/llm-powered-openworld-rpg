@@ -70,7 +70,7 @@ bun run typecheck
 
 ```bash
 bun run test              # 全部 suite
-bun tests/world2d.ts      # 2D 世界：chunk 確定性/壓力場/尋路/日程
+bun tests/world2d.ts      # 2D 世界：chunk 確定性/壓力場/尋路/日程/建築內部
 bun tests/engine-fuzz.ts  # 對抗回歸：作弊/注入/fact guard
 bun tests/combat.ts       # 戰鬥 Monte Carlo 平衡
 bun tests/dialogue.ts     # 交談底線/知識邊界
@@ -87,7 +87,8 @@ bun tests/npc-memory.ts   # NPC 記憶隔離
 
 ## 玩法
 
-- **地圖模式**（預設）：點撳地面/搖桿/WASD 行走，行近 NPC 互動，
+- **地圖模式**（預設）：點撳地面/搖桿/WASD 行走，雙指 pinch 縮放，行近 NPC 互動，
+  行近建築門口可入室內（堂屋/舖頭/講堂/小屋，互動點+在場 NPC），
   建築開舖/交易所，野外種植建造狩獵；戰鬥撳敵人部位選目標。
 - **文字模式**：完整劇情閱讀 + 自由輸入，同一引擎同一存檔。
 - 開局可自訂（模板/命格/同行者），多存檔獨立。

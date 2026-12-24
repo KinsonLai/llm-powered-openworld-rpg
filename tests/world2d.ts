@@ -1,10 +1,14 @@
 // 2D 世界 tests：chunk 確定性、壓力場合理性、尋路、NPC 日程、
 // 地圖移動同步 location、overlay delta、遭遇冷卻。本地可跑：bun tests/world2d.ts
 import {
-  CHUNK, L0_CAP, POIS, chunkAt, ensureMapState, findPath, npcSpotAt,
-  pressureAt, tileAt,
+  CHUNK, INTERIOR_DOOR, L0_CAP, POIS, buildingsOf, chunkAt, ensureMapState,
+  findPath, interiorInteract, interiorKindFor, interiorTileAt, npcSpotAt,
+  poiOf, pressureAt, tileAt,
 } from "../server/src/world2d";
-import { adjudicate, applyMapMove, applyMapOverlay, mapView, newGame, normalizeState } from "../server/src/engine";
+import {
+  adjudicate, applyMapMove, applyMapOverlay, enterInterior, exitInterior,
+  mapView, newGame, normalizeState,
+} from "../server/src/engine";
 
 const rows: string[] = [];
 let failures = 0;
@@ -128,6 +132,83 @@ function check(name: string, ok: boolean, evidence: string) {
   const p = s.map2d?.player;
   check("文字 travel 同步地圖", s.locationId === "market" && Math.abs((p?.x ?? 0) - 80) <= 2,
     `location=${s.locationId} 地圖位置 (${p?.x},${p?.y})`);
+}
+
+// 14. 建築內部：入屋切室內座標、出門返精準 return 座標
+{
+  const s = normalizeState(newGame(42));
+  const town = poiOf("town") as NonNullable<ReturnType<typeof poiOf>>;
+  const inn = buildingsOf(42, town).find((b) => b.label === "客棧") ?? buildingsOf(42, town)[0];
+  const m = ensureMapState(s);
+  s.locationId = "town"; m.lastLocationId = "town";
+  m.player = { x: (inn?.x ?? 0) + Math.floor((inn?.w ?? 3) / 2), y: (inn?.y ?? 0) + (inn?.h ?? 3) };
+  const returnPos = { ...m.player };
+  const entered = inn ? enterInterior(s, "town", inn.x, inn.y) : { ok: false, message: "冇建築" };
+  const view = mapView(s);
+  const moved = applyMapMove(s, 6, 6);
+  const wall = applyMapMove(s, 0, 0);
+  const exited = exitInterior(s);
+  check("入屋/室內移動/出門精準座標",
+    entered.ok && view.interior?.label === inn?.label && moved.ok && !wall.ok
+      && exited.ok && m.interior === null
+      && m.player.x === returnPos.x && m.player.y === returnPos.y,
+    `入${inn?.label} kind=${view.interior?.kind} 互動=${view.interior?.interact.label}，`
+    + `室內行=${moved.ok} 撞牆拒=${!wall.ok}，出門返 (${m.player.x},${m.player.y})`
+    + `=入門前 (${returnPos.x},${returnPos.y})`);
+}
+// 15. 同名民居各自獨立：入 A 出 A、入 B 出 B，唔會入 A 出 B
+{
+  const s = normalizeState(newGame(3));
+  const town = poiOf("town") as NonNullable<ReturnType<typeof poiOf>>;
+  const homes = buildingsOf(3, town).filter((b) => b.label === "民居");
+  const m = ensureMapState(s);
+  s.locationId = "town"; m.lastLocationId = "town";
+  const results: string[] = [];
+  let ok = homes.length >= 2;
+  for (const home of homes.slice(0, 2)) {
+    m.player = { x: home.x + Math.floor(home.w / 2), y: home.y + home.h };
+    const ret = { ...m.player };
+    const e = enterInterior(s, "town", home.x, home.y);
+    const keyOk = m.interior?.bx === home.x && m.interior?.by === home.y;
+    // 行到門口格自動出門
+    const out = applyMapMove(s, INTERIOR_DOOR.x, INTERIOR_DOOR.y);
+    const backOk = m.interior === null && m.player.x === ret.x && m.player.y === ret.y;
+    results.push(`民居(${home.x},${home.y}) 入=${e.ok} key=${keyOk} 門口出=${out.ok} 返原位=${backOk}`);
+    ok = ok && e.ok && keyOk && out.ok && backOk;
+  }
+  check("同名民居獨立出入口", ok, results.join("；") || `民居只有 ${homes.length} 間`);
+}
+// 16. 舊存檔冇 interior 補 null；室內文字 travel 自動清 interior
+{
+  const s = normalizeState(newGame(42));
+  const m = ensureMapState(s);
+  delete (m as { interior?: unknown }).interior;
+  normalizeState(s);
+  const nulled = m.interior === null;
+  const town = poiOf("town") as NonNullable<ReturnType<typeof poiOf>>;
+  const b = buildingsOf(42, town)[0] as NonNullable<ReturnType<typeof buildingsOf>[number]>;
+  s.locationId = "town"; m.lastLocationId = "town";
+  m.player = { x: b.x + Math.floor(b.w / 2), y: b.y + b.h };
+  const e = enterInterior(s, "town", b.x, b.y);
+  adjudicate(s, "前往坊市");
+  normalizeState(s);
+  check("舊存檔 interior=null + travel 清室內",
+    nulled && e.ok && s.locationId === "market" && m.interior === null,
+    `補 null=${nulled}，入屋=${e.ok}，travel 後 location=${s.locationId} interior=${m.interior}`);
+}
+// 17. 四種房型都有互動點 + 門口可企 + 牆唔可穿
+{
+  const kinds = ["hall", "shop", "lecture", "hut"] as const;
+  const ok = kinds.every((k) => {
+    const it = interiorInteract(k);
+    return it.label.length > 0 && it.actionText.length > 0
+      && interiorTileAt(k, it.x, it.y).walkable
+      && interiorTileAt(k, INTERIOR_DOOR.x, INTERIOR_DOOR.y).walkable
+      && !interiorTileAt(k, 0, 0).walkable;
+  }) && interiorKindFor("客棧") === "shop" && interiorKindFor("講堂") === "lecture"
+    && interiorKindFor("民居") === "hut";
+  check("四房型互動點/門口/牆", ok,
+    kinds.map((k) => `${k}:${interiorInteract(k).label}`).join("、"));
 }
 
 console.log(rows.join("\n"));

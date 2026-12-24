@@ -9,8 +9,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Coins, Hammer, Leaf, Minus, Plus, Search, Sprout, Store, Swords, User } from "lucide-react";
 import {
-  CHUNK, L0_CAP, POIS, adjacentWalkable, buildingLabelAt, chunkAt, findPath,
-  hash2, nearestPoi, tileAt, type Tile,
+  CHUNK, INTERIOR_H, INTERIOR_W, L0_CAP, POIS, adjacentWalkable,
+  buildingLabelAt, chunkAt, findPath, hash2, interiorTileAt, nearestPoi,
+  tileAt, type Tile,
 } from "../../server/src/world2d";
 import type { GameState, PartId } from "./controls";
 
@@ -35,16 +36,33 @@ const PAL = {
 // 手機烘焙由幾十 ms 跌到幾 ms。
 const tileSpriteCache = new Map<string, HTMLCanvasElement>();
 function tileSprite(tile: Tile, seed: number, wx: number, wy: number): HTMLCanvasElement {
-  const key = `${tile.kind}:${tile.variant}:${tile.feature ?? ""}`;
+  // key 必須含 seed + 細節桶：drawTile 用 hash2(seed,wx,wy) 決定細節，
+  // 舊 key 只用 kind:variant:feature，第一格決定全圖同類細節、換 seed 唔清。
+  // 細節量化做 8 桶兼用桶座標畫，cache 有界又保留變化。
+  const detail = Math.floor(hash2(seed, wx, wy, 999) * 8);
+  const key = `${seed}:${tile.kind}:${tile.variant}:${tile.feature ?? ""}:${detail}`;
   let sprite = tileSpriteCache.get(key);
   if (!sprite) {
     sprite = document.createElement("canvas");
     sprite.width = BAKE_TILE; sprite.height = BAKE_TILE;
     const g = sprite.getContext("2d") as CanvasRenderingContext2D;
-    drawTile(g, tile, 0, 0, seed, wx, wy);
+    drawTile(g, tile, 0, 0, seed, detail * 17 + tile.variant, detail * 29 + 3);
     tileSpriteCache.set(key, sprite);
+    if (tileSpriteCache.size > 640) {
+      const first = tileSpriteCache.keys().next().value as string;
+      tileSpriteCache.delete(first);
+    }
   }
   return sprite;
+}
+// overlay invalidation：舊版只用 Object.keys().length，刪一加一唔會重烘焙。
+function overlayKey(overlay: Record<string, string>): string {
+  let h = 2166136261;
+  for (const k of Object.keys(overlay).sort()) {
+    const s = `${k}=${overlay[k]};`;
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  }
+  return (h >>> 0).toString(36);
 }
 function bakeChunk(seed: number, cx: number, cy: number, overlay: Record<string, string>): HTMLCanvasElement {
   const c = document.createElement("canvas");
@@ -299,15 +317,16 @@ interface Props {
   onAct: (args: ActArgs) => void;
   onMapMove: (x: number, y: number) => void;
   onMapBuild: (kind: "plant" | "build" | "stall" | "shop" | "exchange", x: number, y: number) => void;
+  onMapInterior: (args: { op: "enter" | "exit"; poiId?: string; bx?: number; by?: number }) => void;
   onOpenSystems: () => void;
 }
 
-export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove, onMapBuild, onOpenSystems }: Props) {
+export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove, onMapBuild, onMapInterior, onOpenSystems }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const miniRef = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState({ w: 360, h: 420 });
-  const [zoom, setZoom] = useState(40);
+  const [zoom, setZoomState] = useState(40);
   const [nearNpc, setNearNpc] = useState<MapNpc | null>(null);
   const [perf, setPerf] = useState({ fps: 0, bakeMs: 0, l0: 0 });
   const [toast, setToast] = useState("");
@@ -316,24 +335,34 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
   stateRef.current = s;
   const busyRef = useRef(busy);
   busyRef.current = busy;
-  const zoomRef = useRef(zoom);
-  zoomRef.current = zoom;
+  // zoom 唯一真相係 zoomRef（繪製同 hit-test 都讀佢）；state 只做 UI 同步，
+  // pinch 期間唔逐 frame setState，避免 re-render 風暴同點撳偏移。
+  const zoomRef = useRef(40);
+  const setZoom = (z: number) => {
+    const c = Math.max(28, Math.min(54, Math.round(z)));
+    zoomRef.current = c;
+    setZoomState(c);
+  };
   const selectedPartRef = useRef(selectedPart);
   selectedPartRef.current = selectedPart;
-  const callbacks = useRef({ onAct, onMapMove, onMapBuild, onSelectPart });
-  callbacks.current = { onAct, onMapMove, onMapBuild, onSelectPart };
+  const callbacks = useRef({ onAct, onMapMove, onMapBuild, onMapInterior, onSelectPart });
+  callbacks.current = { onAct, onMapMove, onMapBuild, onMapInterior, onSelectPart };
 
   const world = useRef({
-    px: s.map.player.x, py: s.map.player.y,
+    px: s.map.interior ? s.map.interior.ix : s.map.player.x,
+    py: s.map.interior ? s.map.interior.iy : s.map.player.y,
     path: [] as { x: number; y: number }[],
     dest: null as { x: number; y: number } | null,
     npcPos: new Map<string, { x: number; y: number; tx: number; ty: number; wanderAt: number; flip: boolean }>(),
     keys: new Set<string>(),
     joy: { active: false, dx: 0, dy: 0 },
-    lastSent: { x: s.map.player.x, y: s.map.player.y },
+    lastSent: s.map.interior
+      ? { x: s.map.interior.ix, y: s.map.interior.iy }
+      : { x: s.map.player.x, y: s.map.player.y },
     sendAt: 0,
     flip: false, moving: false,
-    camX: s.map.player.x, camY: s.map.player.y,
+    camX: s.map.interior ? s.map.interior.ix : s.map.player.x,
+    camY: s.map.interior ? s.map.interior.iy : s.map.player.y,
     bakeCache: new Map<string, HTMLCanvasElement>(),
     bakeMs: [] as number[],
     frames: 0, fpsAt: performance.now(), fps: 0,
@@ -351,16 +380,24 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
     return () => ro.disconnect();
   }, []);
 
-  // server 位置同步：瞬移（文字 travel/回朔）即跟；行走中唔拉返轉頭
+  // server 位置同步：瞬移（文字 travel/回朔/進出建築）即跟；行走中唔拉返轉頭
+  const interiorKey = s.map.interior
+    ? `${s.map.interior.poiId}:${s.map.interior.bx},${s.map.interior.by}` : "";
+  const prevInteriorKey = useRef(interiorKey);
   useEffect(() => {
     const w = world.current;
-    const sp = s.map.player;
+    const sp = s.map.interior
+      ? { x: s.map.interior.ix, y: s.map.interior.iy } : s.map.player;
+    const switched = prevInteriorKey.current !== interiorKey;
+    prevInteriorKey.current = interiorKey;
     const dist = Math.hypot(sp.x - w.px, sp.y - w.py);
-    if (dist > 4 && w.path.length === 0 && !w.joy.active) {
+    if (switched || (dist > 4 && w.path.length === 0 && !w.joy.active)) {
       w.px = sp.x; w.py = sp.y; w.camX = sp.x; w.camY = sp.y;
+      w.path = []; w.dest = null;
       w.lastSent = { x: sp.x, y: sp.y };
+      w.npcPos.clear();
     }
-  }, [s.map.player.x, s.map.player.y]);
+  }, [s.map.player.x, s.map.player.y, interiorKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const sendMove = (force = false) => {
     const w = world.current;
@@ -368,7 +405,11 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
     const now = performance.now();
     if (!force && now - w.sendAt < 700) return;
     if (tx === w.lastSent.x && ty === w.lastSent.y) return;
-    if (!tileAt(stateRef.current.map.seed, tx, ty, stateRef.current.map.overlay).walkable) return;
+    const st0 = stateRef.current;
+    const walkable = st0.map.interior
+      ? interiorTileAt(st0.map.interior.kind, tx, ty).walkable
+      : tileAt(st0.map.seed, tx, ty, st0.map.overlay).walkable;
+    if (!walkable) return;
     w.lastSent = { x: tx, y: ty };
     w.sendAt = now;
     callbacks.current.onMapMove(tx, ty);
@@ -382,6 +423,40 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
     }
     const w = world.current;
     let goal = { x: Math.round(tx), y: Math.round(ty) };
+    if (st.map.interior) {
+      const kind = st.map.interior.kind;
+      if (!interiorTileAt(kind, goal.x, goal.y).walkable) {
+        // 撳家具/牆：行去相鄰可企格
+        const adj = [[0, 1], [0, -1], [1, 0], [-1, 0]]
+          .map(([dx, dy]) => ({ x: goal.x + (dx as number), y: goal.y + (dy as number) }))
+          .find((c) => interiorTileAt(kind, c.x, c.y).walkable);
+        if (!adj) { setToast("那邊走不過去"); return; }
+        goal = adj;
+      }
+      // 室內 BFS（12×10，唔用大世界 A*）
+      const start = { x: Math.round(w.px), y: Math.round(w.py) };
+      const prev = new Map<string, string | null>([[`${start.x},${start.y}`, null]]);
+      const queue = [start];
+      while (queue.length > 0) {
+        const cur = queue.shift() as { x: number; y: number };
+        if (cur.x === goal.x && cur.y === goal.y) break;
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+          const nx = cur.x + dx, ny = cur.y + dy, k = `${nx},${ny}`;
+          if (prev.has(k) || !interiorTileAt(kind, nx, ny).walkable) continue;
+          prev.set(k, `${cur.x},${cur.y}`); queue.push({ x: nx, y: ny });
+        }
+      }
+      if (!prev.has(`${goal.x},${goal.y}`)) { setToast("找不到路過去"); return; }
+      const path: { x: number; y: number }[] = [];
+      let k: string | null = `${goal.x},${goal.y}`;
+      while (k && k !== `${start.x},${start.y}`) {
+        const [x, y] = k.split(",").map(Number);
+        path.unshift({ x: x as number, y: y as number });
+        k = prev.get(k) ?? null;
+      }
+      w.path = path; w.dest = goal;
+      return;
+    }
     if (!tileAt(st.map.seed, goal.x, goal.y, st.map.overlay).walkable) {
       const adj = adjacentWalkable(st.map.seed, st.map.overlay, goal.x, goal.y);
       if (!adj) { setToast("那邊走不過去"); return; }
@@ -436,9 +511,11 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
           const speed = 4.6 * dt;
           const nx = w.px + (mx / len) * speed;
           const ny = w.py + (my / len) * speed;
-          const seed = st.map.seed, ov = st.map.overlay;
-          if (tileAt(seed, Math.round(nx), Math.round(w.py), ov).walkable) w.px = nx;
-          if (tileAt(seed, Math.round(w.px), Math.round(ny), ov).walkable) w.py = ny;
+          const walkAt = (x: number, y: number) => st.map.interior
+            ? interiorTileAt(st.map.interior.kind, x, y).walkable
+            : tileAt(st.map.seed, x, y, st.map.overlay).walkable;
+          if (walkAt(Math.round(nx), Math.round(w.py))) w.px = nx;
+          if (walkAt(Math.round(w.px), Math.round(ny))) w.py = ny;
           w.moving = true;
           if (mx !== 0) w.flip = mx < 0;
           sendMove();
@@ -459,20 +536,47 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
         }
       }
 
-      // 相機平滑跟隨
-      w.camX += (w.px - w.camX) * Math.min(1, dt * 6);
-      w.camY += (w.py - w.camY) * Math.min(1, dt * 6);
+      // 相機平滑跟隨；室內置中成間房（12×10），唔貼門口切走房頂/互動點
+      const camTx = st.map.interior ? INTERIOR_W / 2 - 0.5 : w.px;
+      const camTy = st.map.interior ? INTERIOR_H / 2 - 0.5 : w.py;
+      w.camX += (camTx - w.camX) * Math.min(1, dt * 6);
+      w.camY += (camTy - w.camY) * Math.min(1, dt * 6);
       const toScreen = (x: number, y: number) => ({
         sx: vw / 2 + (x - w.camX) * tilePx,
         sy: vh / 2 + (y - w.camY) * tilePx,
       });
 
-      // ── Chunk 烘焙 + 繪製（只畫相機附近）──
+      // ── 室內 / Chunk 烘焙 + 繪製（只畫相機附近）──
+      if (st.map.interior) {
+        g.fillStyle = "#1d2b38"; g.fillRect(0, 0, vw, vh);
+        const kind = st.map.interior.kind;
+        for (let y = 0; y < INTERIOR_H; y++) {
+          for (let x = 0; x < INTERIOR_W; x++) {
+            const tile = interiorTileAt(kind, x, y);
+            const { sx, sy } = toScreen(x - 0.5, y - 0.5);
+            g.drawImage(tileSprite(tile, st.map.seed, x + st.map.interior.bx, y + st.map.interior.by),
+              sx, sy, tilePx, tilePx);
+            if (tile.feature === "interact") {
+              g.strokeStyle = PAL.gold; g.lineWidth = 2;
+              g.beginPath(); g.arc(sx + tilePx / 2, sy + tilePx / 2, tilePx * 0.34 + Math.sin(t * 4) * 2, 0, 7); g.stroke();
+              g.fillStyle = PAL.gold; g.font = "bold 12px system-ui";
+              g.textAlign = "center"; g.textBaseline = "middle";
+              g.fillText("!", sx + tilePx / 2, sy + tilePx / 2);
+            }
+            if (tile.feature === "exit") {
+              g.fillStyle = "#f4efe2"; g.font = "600 10px system-ui";
+              g.textAlign = "center"; g.fillText("出門", sx + tilePx / 2, sy + tilePx - 7);
+            }
+          }
+        }
+        const title = toScreen(INTERIOR_W / 2 - 0.5, -1.1);
+        label(g, `${st.map.interior.label}（室內）`, title.sx, title.sy);
+      } else {
       g.fillStyle = "#5d8f57"; g.fillRect(0, 0, vw, vh);
       const halfW = vw / 2 / tilePx + 1, halfH = vh / 2 / tilePx + 1;
       const cx0 = Math.floor((w.camX - halfW) / CHUNK), cx1 = Math.floor((w.camX + halfW) / CHUNK);
       const cy0 = Math.floor((w.camY - halfH) / CHUNK), cy1 = Math.floor((w.camY + halfH) / CHUNK);
-      const ovKey = Object.keys(st.map.overlay).length;
+      const ovKey = overlayKey(st.map.overlay);
       for (let cy = cy0; cy <= cy1; cy++) {
         for (let cx = cx0; cx <= cx1; cx++) {
           const key = `${st.map.seed}:${cx},${cy}:${ovKey}`;
@@ -506,6 +610,7 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
         g.fillText(poi.name, sx, sy);
       }
 
+      }
       // 路徑預覽 + 目的地
       if (w.path.length > 0) {
         g.fillStyle = "rgba(244,239,226,0.75)";
@@ -524,7 +629,7 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
       // ── NPC 模擬：L0 上限 30，近先逐 tick；日程目標 + 閒逛；seek/圍觀 ──
       const npcs = st.map.npcs
         .map((n) => ({ n, d: Math.hypot(n.x - w.px, n.y - w.py) }))
-        .filter(({ n, d }) => n.present || d < 34)
+        .filter(({ n, d }) => st.map.interior ? n.present : (n.present || d < 34))
         .sort((a, b) => a.d - b.d)
         .slice(0, L0_CAP);
       const drawList: { sx: number; sy: number; draw: () => void }[] = [];
@@ -551,7 +656,10 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
           pos.wanderAt = now + 2600 + hash2(st.map.seed, idx, Math.floor(now / 1000), 301) * 3200;
           const wx = n.x + Math.round((hash2(st.map.seed, idx, Math.floor(now / 997), 303) - 0.5) * 6);
           const wy = n.y + Math.round((hash2(st.map.seed, idx, Math.floor(now / 991), 305) - 0.5) * 6);
-          if (tileAt(st.map.seed, wx, wy, st.map.overlay).walkable) { pos.tx = wx; pos.ty = wy; }
+          const wanderOk = st.map.interior
+            ? interiorTileAt(st.map.interior.kind, wx, wy).walkable
+            : tileAt(st.map.seed, wx, wy, st.map.overlay).walkable;
+          if (wanderOk) { pos.tx = wx; pos.ty = wy; }
         }
         if (n.companion || n.seekPlayer || st.combat) { pos.tx = tx; pos.ty = ty; }
         else if (Math.hypot(n.x - pos.x, n.y - pos.y) > 9) { pos.tx = n.x; pos.ty = n.y; }
@@ -662,7 +770,7 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
         g.fillStyle = `rgba(16,24,48,${nightAlpha})`;
         g.fillRect(0, 0, vw, vh);
         const { poi, dist } = nearestPoi(w.px, w.py);
-        if (dist < poi.radius + 8) {
+        if (st.map.interior || dist < poi.radius + 8) {
           const { sx, sy } = toScreen(w.px, w.py);
           const grad = g.createRadialGradient(sx, sy, 10, sx, sy, tilePx * 4.2);
           grad.addColorStop(0, "rgba(255,196,110,0.20)");
@@ -736,12 +844,11 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
     g.strokeStyle = "#f4efe2"; g.stroke();
   }, [s.map.player.x, s.map.player.y, s.map.discoveredPois, s.locationId]);
 
-  const onTap = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
+  const handleTap = (clientX: number, clientY: number, rect: DOMRect) => {
     const w = world.current;
-    const tilePx = zoom;
-    const wx = w.camX + (e.clientX - rect.left - rect.width / 2) / tilePx;
-    const wy = w.camY + (e.clientY - rect.top - rect.height / 2) / tilePx;
+    const tilePx = zoomRef.current; // hit-test 同繪製同一 zoom，縮放後唔偏移
+    const wx = w.camX + (clientX - rect.left - rect.width / 2) / tilePx;
+    const wy = w.camY + (clientY - rect.top - rect.height / 2) / tilePx;
     // 戰鬥：撳敵人部位熱區
     if (s.combat) {
       const ex = w.px + 2.4, ey = w.py;
@@ -760,18 +867,74 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
       setToast("戰鬥中——撳敵人部位選目標，或用下面招式");
       return;
     }
+    // 室內互動點：撳金圈直接做該功能（櫃檯打探/讀書/查看/休息）
+    if (s.map.interior) {
+      const it = s.map.interior.interact;
+      if (Math.hypot(wx - it.x, wy - it.y) < 0.7) {
+        onAct({ text: it.actionText, source: "button" });
+        return;
+      }
+    }
     // 撳 NPC：行過去
     for (const n of s.map.npcs) {
+      if (s.map.interior && !n.present) continue;
       const pos = world.current.npcPos.get(n.id);
       const nx = pos?.x ?? n.x, ny = pos?.y ?? n.y;
       if (Math.hypot(wx - nx, wy - ny) < 0.9 && n.present) {
-        const adj = adjacentWalkable(s.map.seed, s.map.overlay, Math.round(nx), Math.round(ny));
-        if (adj) walkTo(adj.x, adj.y);
+        if (s.map.interior) walkTo(nx, ny);
+        else {
+          const adj = adjacentWalkable(s.map.seed, s.map.overlay, Math.round(nx), Math.round(ny));
+          if (adj) walkTo(adj.x, adj.y);
+        }
         setToast(`走向${n.name}（${n.activity}）`);
         return;
       }
     }
     walkTo(wx, wy);
+  };
+
+  // ── Pointer 狀態機：單指放開（位移細）先算 tap；雙指 pinch 縮放 28..54，
+  // 過程唔誤觸行路/部位；搖桿用緊時地圖 tap 唔生效。──
+  const activePointers = useRef(new Map<number, { x: number; y: number; sx: number; sy: number }>());
+  const pinch = useRef<{ dist: number; zoom: number } | null>(null);
+  const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    activePointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY });
+    if (activePointers.current.size === 2) {
+      const pts = [...activePointers.current.values()];
+      const a = pts[0] as { x: number; y: number };
+      const b = pts[1] as { x: number; y: number };
+      pinch.current = { dist: Math.hypot(a.x - b.x, a.y - b.y), zoom: zoomRef.current };
+    }
+  };
+  const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rec = activePointers.current.get(e.pointerId);
+    if (!rec) return;
+    rec.x = e.clientX; rec.y = e.clientY;
+    if (pinch.current && activePointers.current.size >= 2) {
+      const pts = [...activePointers.current.values()];
+      const a = pts[0] as { x: number; y: number };
+      const b = pts[1] as { x: number; y: number };
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      if (pinch.current.dist > 0) {
+        // 只改 zoomRef（繪製即時跟），唔逐 frame setState
+        zoomRef.current = Math.max(28, Math.min(54, pinch.current.zoom * dist / pinch.current.dist));
+      }
+    }
+  };
+  const onPointerEnd = (e: React.PointerEvent<HTMLCanvasElement>, cancelled: boolean) => {
+    const rec = activePointers.current.get(e.pointerId);
+    const wasPinch = pinch.current !== null;
+    activePointers.current.delete(e.pointerId);
+    if (activePointers.current.size < 2 && pinch.current) {
+      pinch.current = null;
+      setZoom(zoomRef.current); // 手勢完先同步 state
+    }
+    if (cancelled || wasPinch || !rec) return;
+    if (world.current.joy.active) return; // 搖桿第二指唔亂跳/唔誤觸行路
+    const moved = Math.hypot(e.clientX - rec.sx, e.clientY - rec.sy);
+    if (moved > 12) return; // 拖動唔算 tap
+    handleTap(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect());
   };
 
   useEffect(() => {
@@ -780,17 +943,25 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
     return () => clearTimeout(id);
   }, [toast]);
   const joyRef = useRef<HTMLDivElement>(null);
+  const joyPointerId = useRef<number | null>(null);
   const [joyKnob, setJoyKnob] = useState({ x: 0, y: 0 });
   const joyPointer = (e: React.PointerEvent, phase: "down" | "move" | "up") => {
     const el = joyRef.current;
     if (!el) return;
     if (phase === "up") {
+      if (joyPointerId.current !== null && e.pointerId !== joyPointerId.current) return;
+      joyPointerId.current = null;
       world.current.joy = { active: false, dx: 0, dy: 0 };
       setJoyKnob({ x: 0, y: 0 });
       sendMove(true);
       return;
     }
-    if (phase === "down") el.setPointerCapture(e.pointerId);
+    if (phase === "down") {
+      if (joyPointerId.current !== null) return; // 第二指唔搶搖桿
+      joyPointerId.current = e.pointerId;
+      el.setPointerCapture(e.pointerId);
+    }
+    if (e.pointerId !== joyPointerId.current) return;
     if (!world.current.joy.active && phase === "move") return;
     const r = el.getBoundingClientRect();
     let dx = (e.clientX - (r.left + r.width / 2)) / (r.width / 2);
@@ -816,32 +987,40 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
     <div ref={wrapRef} className="relative min-h-[196px] flex-1 overflow-hidden bg-[#5d8f57]">
       <canvas
         ref={canvasRef}
-        aria-label={`2D 地圖：${s.map.areaName}，點撳地面行走，行近人物互動`}
+        aria-label={s.map.interior
+          ? `室內地圖：${s.map.interior.label}，點撳地面行走，行到門口出門，雙指縮放`
+          : `2D 地圖：${s.map.areaName}，點撳地面行走，行近人物互動，雙指縮放`}
         className="block h-full w-full touch-none"
         style={{ width: size.w, height: size.h }}
-        onPointerDown={onTap}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={(e) => onPointerEnd(e, false)}
+        onPointerCancel={(e) => onPointerEnd(e, true)}
       />
       {/* 左上：地點/壓力場/perf */}
       <div className="pointer-events-none absolute left-2 top-2 max-w-[56%] rounded-lg bg-[rgba(24,36,44,0.82)] px-2.5 py-1.5 text-[#f4efe2]">
         <p className="font-scroll text-sm font-bold leading-5">
-          {s.map.areaName}
-          {building && <span className="ml-1.5 text-[11px] font-semibold text-[#c9a45c]">{building}前</span>}
+          {s.map.interior ? s.map.interior.label : s.map.areaName}
+          {building && !s.map.interior && <span className="ml-1.5 text-[11px] font-semibold text-[#c9a45c]">{building}前</span>}
+          {s.map.interior && <span className="ml-1.5 text-[11px] font-semibold text-[#c9a45c]">室內</span>}
           <span className="ml-1.5 text-[11px] font-normal text-[#c8d4cc]">{dangerLabel} · 靈氣 {Math.round(s.map.qi * 100)}</span>
         </p>
         <p className="text-[10px] tabular-nums leading-4 text-[#93a89b]">
-          {perf.fps} fps · 烘焙 {perf.bakeMs}ms · NPC {perf.l0}/{L0_CAP} · 探索 {s.map.visitedChunks} 區
+          {perf.fps} fps · 烘焙 {perf.bakeMs}ms · NPC {perf.l0}/{L0_CAP} · 縮放 {zoom} · 探索 {s.map.visitedChunks} 區
         </p>
       </div>
       {/* 小地圖 */}
-      <canvas ref={miniRef} width={64} height={64} aria-label="小地圖"
-        className="absolute right-2 top-2 rounded-lg border border-[rgba(201,164,92,0.5)]" />
+      {!s.map.interior && (
+        <canvas ref={miniRef} width={64} height={64} aria-label="小地圖"
+          className="absolute right-2 top-2 rounded-lg border border-[rgba(201,164,92,0.5)]" />
+      )}
       {/* 縮放 */}
       <div className="absolute right-2 top-[72px] flex gap-1.5">
-        <button type="button" aria-label="放大地圖" onClick={() => setZoom((z) => Math.min(54, z + 6))}
+        <button type="button" aria-label="放大地圖" onClick={() => setZoom(zoomRef.current + 6)}
           className="flex h-8 w-8 items-center justify-center rounded-full bg-[rgba(24,36,44,0.82)] text-[#f4efe2]">
           <Plus size={17} />
         </button>
-        <button type="button" aria-label="縮小地圖" onClick={() => setZoom((z) => Math.max(28, z - 6))}
+        <button type="button" aria-label="縮小地圖" onClick={() => setZoom(zoomRef.current - 6)}
           className="flex h-8 w-8 items-center justify-center rounded-full bg-[rgba(24,36,44,0.82)] text-[#f4efe2]">
           <Minus size={17} />
         </button>
@@ -886,16 +1065,38 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
         </section>
       )}
 
-      {/* 建築/野外快捷（冇近 NPC 先出，唔遮地圖） */}
-      {!nearNpc && !s.combat && !s.dialogue && !s.pending && (
-        <div className="absolute bottom-3 right-2.5 flex max-w-[58%] flex-wrap justify-end gap-1.5">
-          {building && (
-            <button type="button" disabled={busy} onClick={() => onAct({ text: "探索周圍", source: "button" })}
-              className="rounded-full bg-[rgba(24,36,44,0.86)] px-3.5 py-2 text-sm font-medium text-[#f4efe2] disabled:opacity-50">
+      {/* 進出建築/室內互動：獨立顯示，唔俾近 NPC 卡遮住 */}
+      {!s.combat && !s.dialogue && !s.pending && (s.map.interior || s.map.buildingRef) && (
+        <div className="absolute bottom-[118px] right-2.5 flex max-w-[72%] flex-wrap justify-end gap-1.5">
+          {s.map.interior ? (
+            <>
+              <button type="button" disabled={busy}
+                onClick={() => onAct({ text: s.map.interior?.interact.actionText ?? "探索周圍", source: "button" })}
+                className="rounded-full bg-[var(--accent)] px-3.5 py-2 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-50">
+                {s.map.interior.interact.label}
+              </button>
+              <button type="button" disabled={busy}
+                onClick={() => onMapInterior({ op: "exit" })}
+                className="rounded-full bg-[rgba(24,36,44,0.86)] px-3.5 py-2 text-sm font-medium text-[#f4efe2] disabled:opacity-50">
+                走出{s.map.interior.label}
+              </button>
+            </>
+          ) : (
+            <button type="button" disabled={busy}
+              onClick={() => {
+                const ref = s.map.buildingRef;
+                if (ref) onMapInterior({ op: "enter", poiId: ref.poiId, bx: ref.bx, by: ref.by });
+              }}
+              className="rounded-full bg-[var(--accent)] px-3.5 py-2 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-50">
               進入{building}
             </button>
           )}
-          {(s.locationId === "town" || s.locationId === "market") && (
+        </div>
+      )}
+      {/* 建築/野外快捷（冇近 NPC 先出，唔遮地圖） */}
+      {!nearNpc && !s.combat && !s.dialogue && !s.pending && (
+        <div className="absolute bottom-3 right-2.5 flex max-w-[58%] flex-wrap justify-end gap-1.5">
+          {!s.map.interior && (s.locationId === "town" || s.locationId === "market") && (
             <>
               <button type="button" disabled={busy}
                 onClick={() => { const t = adjacentTile(); onMapBuild("shop", t.x, t.y); }}
@@ -915,6 +1116,7 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
               管理生意
             </button>
           )}
+          {!s.map.interior && (<>
           <button type="button" disabled={busy}
             onClick={() => { const t = adjacentTile(); onMapBuild("plant", t.x, t.y); }}
             className="flex items-center gap-1 rounded-full bg-[rgba(24,36,44,0.86)] px-3.5 py-2 text-sm font-medium text-[#f4efe2] disabled:opacity-50">
@@ -931,6 +1133,7 @@ export function MapView({ s, busy, selectedPart, onSelectPart, onAct, onMapMove,
               <Leaf size={14} />狩獵
             </button>
           )}
+          </>)}
         </div>
       )}
 
